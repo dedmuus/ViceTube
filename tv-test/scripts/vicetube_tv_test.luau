@@ -1,4 +1,4 @@
--- ViceTube TV test v0.5 (step 2 of the ViceTube plan).
+-- ViceTube TV test v0.6 (step 2 of the ViceTube plan).
 -- Finds TVs near you and tries to put a test picture on the TV's own screen.
 -- Everything it learns goes to vise.log, lines start with "[ViceTube]".
 --
@@ -14,6 +14,11 @@
 
 local N = vise.native
 local SPRITE_SIG = "u64,u64,f32,f32,f32,f32,f32,i32,i32,i32,i32,f32,f32,f32,f32->"
+-- Our own pictures (picture_rgba = a dictionary holding one texture named joaat(name)):
+-- drawn like VISE's ui_kit does, called by hash.
+local SCRIPT_SPRITE = "0x9F47B86CD5A28148" -- GRAPHICS::_DRAW_SCRIPT_SPRITE_WITH_UV
+local SCRIPT_SPRITE_SIG = "u64,u32,f32,f32,f32,f32,f32,i32,i32,i32,i32,f32,f32,f32,f32->"
+local PIC_NAME = "vicetube_tv_test"
 -- A stock phone wallpaper: a picture the game can always draw (see VISE docs/ui/pictures.md).
 local STOCK_PIC = vise.mm3_64("phone_home_background_01")
 local SCAN_RADIUS = 25.0
@@ -114,12 +119,13 @@ local screen_test = false
 local tv_way = 0 -- 0 = off
 local ways: { { label: string, id: number, screen: Screen, skip: boolean, mode: string } } = {}
 local skipped: { [string]: boolean } = {} -- entities whose default screen we turned off
+local sound_changed: { [string]: string } = {}
 local our_pic: string? = nil
 
 local MODES = {
-    { mode = "cover", label = "black cover" },
-    { mode = "ours", label = "black cover + 4 test strips" },
-    { mode = "stop", label = "black cover + 4 test strips + stop game video" },
+    { mode = "ours", label = "our picture" },
+    { mode = "quiet", label = "our picture + TV sound to 0" },
+    { mode = "off", label = "our picture + TV sound off" },
 }
 
 local function rebuild_ways()
@@ -423,7 +429,7 @@ local function make_our_picture()
             buffer.writeu32(buf, (y * W + x) * 4, c) -- little endian: R,G,B,A bytes
         end
     end
-    local key, why = vise.gameui.picture_rgba("vicetube_tv_test", W, H, buf)
+    local key, why = vise.gameui.picture_rgba(PIC_NAME, W, H, buf)
     if type(key) == "string" then
         our_pic = key
         log("our test picture key=" .. key)
@@ -439,28 +445,20 @@ end
 
 -- Our picture is a dictionary: try it as a single picture and as dictionary + texture name.
 local our_ready: boolean? = nil
-local function draw_ours(cx: number, cy: number, w: number, h: number)
+local function draw_ours(cx: number, cy: number, w: number, h: number, cover: boolean)
     if not our_pic then return end
     local pic = our_pic :: string
-    local ok, ready = pcall(vise.gameui.texture_set, pic)
-    our_ready = ok and ready == true
-    local th = string.format("0x%016X", vise.joaat("vicetube_tv_test"))
-    local mm = vise.mm3_64("vicetube_tv_test")
-    local pairs_ = { { pic, pic }, { th, pic }, { pic, th }, { mm, pic } }
-    local sw = w / 4
-    for i, pr in pairs_ do
-        call("GRAPHICS::_DRAW_SPRITE_WITH_UV", SPRITE_SIG, pr[1], pr[2],
-            cx - w / 2 + sw * (i - 0.5), cy, sw * 0.9, h, 0.0, 255, 255, 255, 255, 0.0, 0.0, 1.0, 1.0)
+    local hash = vise.joaat(PIC_NAME)
+    if our_ready == nil then
+        local okc, found = call("GRAPHICS::_IS_TEXTURE_IN_DICT", "u64,u32->b", pic, hash)
+        our_ready = okc and found == true
+        log("our picture in its dictionary: " .. (okc and tostring(found) or tostring(found)))
     end
-end
-
--- The wallpaper tinted black, drawn a few times: covers the game's TV picture.
-local function draw_black(stock_ready: boolean)
-    if not stock_ready then return end
-    for _ = 1, 6 do
-        call("GRAPHICS::_DRAW_SPRITE_WITH_UV", SPRITE_SIG, STOCK_PIC, STOCK_PIC,
-            0.5, 0.5, 1.0, 1.0, 0.0, 0, 0, 0, 255, 0.0, 0.0, 1.0, 1.0)
+    -- black over the whole screen (our picture tinted black), then the colour bars
+    if cover then
+        call(SCRIPT_SPRITE, SCRIPT_SPRITE_SIG, pic, hash, 0.5, 0.5, 1.0, 1.0, 0.0, 0, 0, 0, 255, 0.0, 0.0, 1.0, 1.0)
     end
+    call(SCRIPT_SPRITE, SCRIPT_SPRITE_SIG, pic, hash, cx, cy, w, h, 0.0, 255, 255, 255, 255, 0.0, 0.0, 1.0, 1.0)
 end
 
 local logged_draw = false
@@ -470,7 +468,7 @@ local function screen_test_tick()
         call("GRAPHICS::_DRAW_SPRITE_WITH_UV", SPRITE_SIG, STOCK_PIC, STOCK_PIC,
             0.30, 0.5, 0.12, 0.40, 0.0, 255, 255, 255, 255, 0.0, 0.0, 1.0, 1.0)
     end
-    draw_ours(0.62, 0.5, 0.3, 0.2)
+    draw_ours(0.62, 0.5, 0.2, 0.2, false)
     if not logged_draw then
         logged_draw = true
         log("screen test: stock picture ready=" .. tostring(ready) .. ", our picture ready=" .. tostring(our_ready))
@@ -507,11 +505,8 @@ local function tv_tick()
     end
     call("GRAPHICS::SET_SCRIPT_GFX_DRAW_ORDER", "i32->", 7) -- draw late
     call("HUD::SET_TEXT_RENDER_ID", "i32->", rid)
-    local stock_ready = vise.gameui.texture_set(STOCK_PIC) == true
-    draw_black(stock_ready)
-    if w.mode ~= "cover" then
-        draw_ours(0.5, 0.5, 0.9, 0.5) -- 4 strips, each a different way to name our picture
-    end
+    local stock_ready = false
+    draw_ours(0.5, 0.5, 0.6, 0.6, true)
     call("HUD::SET_TEXT_RENDER_ID", "i32->", default_rid)
     call("GRAPHICS::SET_SCRIPT_GFX_DRAW_ORDER", "i32->", 4)
     if logged_way ~= tv_way then
@@ -531,6 +526,16 @@ local function unskip_all()
     for ent in skipped do
         set_skip(ent, false)
     end
+    for ent, how in sound_changed do
+        if how == "volume" then
+            local ok, r = call("AUDIO::_SET_ENTITY_RADIO_VOLUME", "h,f32,b->b", ent, 1.0, false)
+            log("TV sound back to 1: " .. tostring(r) .. (ok and "" or " (call failed)"))
+        else
+            local ok, r = call("AUDIO::_TURN_ENTITY_RADIO_ON", "h,b->b", ent, false)
+            log("TV sound back on: " .. tostring(r) .. (ok and "" or " (call failed)"))
+        end
+    end
+    sound_changed = {}
 end
 
 local function next_way()
@@ -548,10 +553,18 @@ local function next_way()
     if w.skip and w.screen.entity then
         set_skip(w.screen.entity :: string, true)
     end
-    if w.mode == "stop" and w.screen.entity then
-        for slot = 0, w.screen.rt_count - 1 do
-            local ok, r = call("GRAPHICS::_UPDATE_BINK_MOVIE_ON_ENTITY", "h,i32,i32->b", w.screen.entity, slot, -1)
-            log(string.format("stop game video slot %d: %s", slot, ok and tostring(r) or tostring(r)))
+    if w.screen.entity then
+        local ent = w.screen.entity :: string
+        local oki, on = call("AUDIO::_GET_ENTITY_RADIO_IS_ON", "h,b->b", ent, false)
+        log("TV sound is on: " .. tostring(on) .. (oki and "" or " (call failed)"))
+        if w.mode == "quiet" then
+            local ok, r = call("AUDIO::_SET_ENTITY_RADIO_VOLUME", "h,f32,b->b", ent, 0.0, false)
+            log("TV sound to 0: " .. tostring(r) .. (ok and "" or " (call failed)"))
+            sound_changed[ent] = "volume"
+        elseif w.mode == "off" then
+            local ok, r = call("AUDIO::_TURN_ENTITY_RADIO_OFF", "h,b->b", ent, false)
+            log("TV sound off: " .. tostring(r) .. (ok and "" or " (call failed)"))
+            sound_changed[ent] = "off"
         end
     end
     say(string.format("way %d of %d: %s (id %d). Look at the TV!", tv_way, #ways, w.label, w.id))
@@ -579,6 +592,7 @@ local function stop_all()
     if our_pic then
         vise.gameui.picture_release(our_pic :: string)
         our_pic = nil
+        our_ready = nil
     end
     say("stopped and cleaned up")
 end
@@ -594,7 +608,7 @@ vise.on_tick(function()
         started = true
         local ok, r = call("HUD::GET_DEFAULT_SCRIPT_RENDERTARGET_RENDER_ID", "->i32")
         if ok and type(r) == "number" then default_rid = r end
-        log(string.format("loaded v0.5: %d models in list, default render id %d. NUMPAD1 look, NUMPAD5 near, NUMPAD4 old scan, NUMPAD2 screen test, NUMPAD3 TV test, NUMPAD0 stop", (if load_catalog() then MODEL_COUNT else 0), default_rid))
+        log(string.format("loaded v0.6: %d models in list, default render id %d. NUMPAD1 look, NUMPAD5 near, NUMPAD4 old scan, NUMPAD2 screen test, NUMPAD3 TV test, NUMPAD0 stop", (if load_catalog() then MODEL_COUNT else 0), default_rid))
     end
     local I = vise.input
     if I.just_pressed("NUMPAD1") then look() end

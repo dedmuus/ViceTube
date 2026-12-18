@@ -41,9 +41,9 @@ middle of the TV screen.
              screen (only if NUMPAD 1 hit a wall)
   NUMPAD 3   try a way of drawing on the TV
              press again for the next way
-             way 1 = black cover
-             way 2 = black + 4 test strips
-             way 3 = also stops the game video
+             way 1 = our picture (black + colour bars)
+             way 2 = also TV sound to 0
+             way 3 = also TV sound off
              NUMPAD 0 puts the TV back
   NUMPAD 2   test picture on your screen (on / off)
   NUMPAD 4   old scan (not needed)
