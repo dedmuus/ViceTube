@@ -1,4 +1,4 @@
--- ViceTube TV test v0.29 (step 2 of the ViceTube plan).
+-- ViceTube TV test v0.30 (step 2 of the ViceTube plan).
 -- Finds TVs near you and tries to put a test picture on the TV's own screen.
 -- Everything it learns goes to vise.log, lines start with "[ViceTube]".
 --
@@ -136,7 +136,7 @@ local FRAME_NAME = "vicetube_frame"
 local FRAME_KEY = vise.mm3_64(FRAME_NAME)
 local video = { state = "none", why = "" }
 local card_row = 0
-local chan = { on = false, rt = 0, card = nil :: string?, tv = nil :: string?, tvs = {} :: { string }, tv_live = {} :: { [string]: boolean }, next_check = 0.0, lent = false, next_pick = 0.0, free_at = 0.0, logged = false, user_paused = false }
+local chan = { on = false, rt = 0, card = nil :: string?, tv = nil :: string?, tvs = {} :: { string }, tv_live = {} :: { [string]: boolean }, next_check = 0.0, lent = false, next_pick = 0.0, free_at = 0.0, logged = false, user_paused = false, tuned = true, flip = 0, flip_at = 0.0 }
 
 local MODES = {
     { mode = "ours", label = "our picture" },
@@ -866,7 +866,7 @@ local function room_tick()
             room.frame, room.same = fc, 0
             if room.paused then
                 room.paused = false
-                if not chan.user_paused then pcall(vise.events.emit, "vicetube.resume", nil) end
+                if not chan.user_paused and chan.tuned then pcall(vise.events.emit, "vicetube.resume", nil) end
                 log("channel: game running again, video goes on")
             end
         else
@@ -1062,6 +1062,8 @@ local function chan_on(src: any)
     chan.tvs = all
     chan.tv = ent
     chan.on = true
+    chan.tuned = true
+    chan.flip = 0
     pause_binks()
     video.state = "asked"
     local oke, err = pcall(vise.events.emit, "vicetube.play", src)
@@ -1078,8 +1080,11 @@ local function chan_lend(on: boolean)
     if chan.lent == on then return end
     chan.lent = on
     for _, tv in ipairs(chan.tvs) do
-        call("GRAPHICS::_UPDATE_RENDER_TARGET_ON_ENTITY", "h,i32,i32->i32", tv, 0, if on then -1 else chan.rt)
+        if on or chan.tuned then
+            call("GRAPHICS::_UPDATE_RENDER_TARGET_ON_ENTITY", "h,i32,i32->i32", tv, 0, if on then -1 else chan.rt)
+        end
     end
+    chan.tv_live = {}
     log(if on then "channel: lent the screen to the phone app" else "channel: the TVs have the screen again")
 end
 
@@ -1106,6 +1111,36 @@ local function chan_off(free: boolean)
     end
 end
 
+-- ViceTube is its own channel on the TV. Flip away (D-pad left/right) = the game's
+-- channels come back and our video waits (paused); flip back = ViceTube again.
+local function chan_tune(on: boolean)
+    if not chan.on or chan.tuned == on then return end
+    chan.tuned = on
+    chan.flip = 0
+    chan.tv_live = {}
+    if on then
+        if not chan.lent then
+            for _, tv in ipairs(chan.tvs) do
+                call("GRAPHICS::_UPDATE_RENDER_TARGET_ON_ENTITY", "h,i32,i32->i32", tv, 0, chan.rt)
+            end
+        end
+        pause_binks()
+        if not chan.user_paused then pcall(vise.events.emit, "vicetube.resume", nil) end
+        chan.logged = false
+        log("channel: back on the ViceTube channel")
+        pcall(vise.subtitle.show, "ViceTube channel", 2000)
+    else
+        for _, tv in ipairs(chan.tvs) do
+            call("GRAPHICS::_UPDATE_RENDER_TARGET_ON_ENTITY", "h,i32,i32->i32", tv, 0, -1)
+            call("GRAPHICS::_REMOVE_PER_ENTITY_RENDER_TARGET", "h->", tv)
+        end
+        resume_binks()
+        pcall(vise.events.emit, "vicetube.pause", nil)
+        log("channel: flipped to the game's TV channels, ViceTube video waits")
+        pcall(vise.subtitle.show, "Game TV. Flip back the other way for ViceTube", 3000)
+    end
+end
+
 local function chan_tick()
     card_step()
     if chan.free_at > 0 and clock_ms >= chan.free_at and not chan.on then
@@ -1117,7 +1152,7 @@ local function chan_tick()
         end
         chan.rt, chan.free_at = 0, 0
     end
-    if chan.on and not chan.lent and clock_ms >= chan.next_check then
+    if chan.on and chan.tuned and not chan.lent and clock_ms >= chan.next_check then
         -- a TV's screen only exists while that TV is on: (re)attach ours when one comes on
         chan.next_check = clock_ms + 1500
         for _, tv in ipairs(chan.tvs) do
@@ -1130,7 +1165,7 @@ local function chan_tick()
             chan.tv_live[tv] = live
         end
     end
-    if not chan.on or chan.card == nil or chan.lent then return end
+    if not chan.on or not chan.tuned or chan.card == nil or chan.lent then return end
     local key = chan.card :: string
     call("GRAPHICS::SET_SCRIPT_GFX_DRAW_ORDER", "i32->", 4)
     call("HUD::SET_TEXT_RENDER_ID", "i32->", chan.rt)
@@ -1233,6 +1268,7 @@ local app = {
     pad_watch = false,
     tv_said = {} :: { [string]: boolean },
     remote_url = "",
+    qr = nil :: any, -- picture of the queue page address (scan with your phone)
     pad_held = 0,
     pad_seen = false,
     focus_slot = nil :: number?,
@@ -1377,6 +1413,7 @@ local function cast(item: any)
     chan.user_paused = false
     if chan.on then
         video.state = "asked"
+        chan_tune(true)
         pcall(vise.events.emit, "vicetube.play", { url = url, title = item.title, channel = item.channel, dur = item.dur })
     else
         chan_on({ url = url, title = item.title, channel = item.channel, dur = item.dur })
@@ -1394,7 +1431,9 @@ end
 
 local function set_paused(p: boolean)
     chan.user_paused = p
-    pcall(vise.events.emit, if p then "vicetube.pause" else "vicetube.resume", nil)
+    if chan.tuned or p then
+        pcall(vise.events.emit, if p then "vicetube.pause" else "vicetube.resume", nil)
+    end
     app_status(if p then "Paused" else "Playing")
 end
 
@@ -1877,7 +1916,7 @@ local function glass_paint()
             x += widths[i] + 12
         end
         y += chip_h + 20
-        local bottom = H - (if app.now ~= nil and chan.on then 84 else 16)
+        local bottom = H - (if app.now ~= nil and chan.on then 84 elseif app.remote_url ~= "" then 176 else 16)
         if app.loading then
             D.text("Loading " .. app.title .. "...", 24, y + 10, { size = 28, color = MUTED })
         elseif #app.items == 0 then
@@ -1927,9 +1966,16 @@ local function glass_paint()
     end
     if app.remote_url ~= "" and not (app.now ~= nil and chan.on) and app.screen ~= "video" then
         -- where the queue page is (your real phone or PC)
-        D.rect(0, H - 64, W, 64, { 15, 15, 15, 0.95 })
-        D.text("Queue from your phone: " .. string.gsub(app.remote_url, "^http://", ""), W / 2, H - 46,
-            { size = 20, color = { 170, 170, 170, 1 }, align = "center" })
+        D.rect(0, H - 168, W, 168, { 15, 15, 15, 0.97 })
+        local tx = 24
+        if app.qr ~= nil then
+            D.image(app.qr, 24, H - 156, 144, 144, WHITE)
+            tx = 186
+        end
+        D.text("Queue videos from your phone", tx, H - 140, { size = 24, color = WHITE, face = "bold", max_width = W - tx - 16 })
+        D.text(if app.qr ~= nil then "Point your phone camera here, or open:" else "Open this in your phone's browser:",
+            tx, H - 104, { size = 20, color = { 170, 170, 170, 1 }, max_width = W - tx - 16 })
+        D.text((string.gsub(app.remote_url, "^http://", "")), tx, H - 74, { size = 22, color = WHITE, max_width = W - tx - 16 })
     end
 end
 
@@ -1984,7 +2030,7 @@ local function app_tick(dt: number)
         app.pad_watch = want_pad
         pcall(vise.events.emit, "vicetube.pad_watch", { on = want_pad })
     end
-    if chan.on and not app.open then tv_guard() end
+    if chan.on and chan.tuned and not app.open then tv_guard() end
     icon_step()
     tile_step()
     if app.tile ~= nil then
@@ -2067,9 +2113,20 @@ pcall(vise.events.on, "vicetube.pad", function(p: any)
     if type(p.btn) == "string" and app.open and not app.kb_open and #app.padq < 8 then
         table.insert(app.padq, p.btn)
     elseif type(p.btn) == "string" and not app.open and chan.on then
-        -- watching TV: D-pad up / down = ViceTube volume
-        if p.btn == "up" then pcall(vise.events.emit, "vicetube.volume", { step = 0.05 })
-        elseif p.btn == "down" then pcall(vise.events.emit, "vicetube.volume", { step = -0.05 }) end
+        -- watching TV: D-pad up / down = ViceTube volume, left / right = change channel
+        if (p.btn == "left" or p.btn == "right") and clock_ms >= chan.flip_at then
+            chan.flip_at = clock_ms + 350 -- a held button repeats: one flip per press
+            local d = if p.btn == "right" then 1 else -1
+            if chan.tuned then
+                chan_tune(false)
+                chan.flip = d
+            else
+                chan.flip += d
+                log("channel: game channel flip " .. p.btn .. " (" .. chan.flip .. " from ViceTube)")
+                if chan.flip == 0 then chan_tune(true) end
+            end
+        elseif chan.tuned and p.btn == "up" then pcall(vise.events.emit, "vicetube.volume", { step = 0.05 })
+        elseif chan.tuned and p.btn == "down" then pcall(vise.events.emit, "vicetube.volume", { step = -0.05 }) end
     end
 end)
 
@@ -2088,6 +2145,11 @@ pcall(vise.events.on, "vicetube.remote", function(p: any)
         if chan.on then chan_off(false) end
     elseif p.cmd == "volume" and type(p.v) == "number" then
         pcall(vise.subtitle.show, string.format("ViceTube volume %d%%", math.floor(p.v * 100 + 0.5)), 1500)
+    elseif p.cmd == "copied" and type(p.msg) == "string" then
+        local t = if type(p.title) == "string" and p.title ~= "" then p.title else "your link"
+        pcall(vise.subtitle.show, "ViceTube: " .. t .. " - " .. p.msg, 3000)
+    elseif p.cmd == "qr" and type(p.name) == "string" then
+        app.qr = { key = vise.mm3_64(p.name), name = p.name }
     elseif p.cmd == "address" and type(p.url) == "string" then
         app.remote_url = p.url
         if not app.said["remote_url"] then
@@ -2126,7 +2188,7 @@ vise.on_tick(function(dt: number)
         started = true
         local ok, r = call("HUD::GET_DEFAULT_SCRIPT_RENDERTARGET_RENDER_ID", "->i32")
         if ok and type(r) == "number" then default_rid = r end
-        log(string.format("loaded v0.29: %d models in list, default render id %d. NUMPAD1 look, NUMPAD5 near, NUMPAD4 old scan, NUMPAD2 screen test, NUMPAD3 ViceTube + YouTube test, NUMPAD9 ViceTube + clip, NUMPAD8 phone app, NUMPAD7 phone drawing way, NUMPAD6 single ways, NUMPAD0 stop", (if load_catalog() then MODEL_COUNT else 0), default_rid))
+        log(string.format("loaded v0.30: %d models in list, default render id %d. NUMPAD1 look, NUMPAD5 near, NUMPAD4 old scan, NUMPAD2 screen test, NUMPAD3 ViceTube + YouTube test, NUMPAD9 ViceTube + clip, NUMPAD8 phone app, NUMPAD7 phone drawing way, NUMPAD6 single ways, NUMPAD0 stop", (if load_catalog() then MODEL_COUNT else 0), default_rid))
     end
     local I = vise.input
     if I.just_pressed("NUMPAD1") then look() end

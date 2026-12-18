@@ -246,6 +246,8 @@ void remote_stop()
     if (g_thread.joinable()) g_thread.join();
 }
 
+int remote_port() { return g_run ? g_port : 0; }
+
 std::string remote_address()
 {
     std::lock_guard<std::mutex> lk(g_addr_mu);

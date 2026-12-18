@@ -24,5 +24,7 @@ int remote_start(RemoteHooks hooks);
 void remote_stop();
 // "http://192.168.x.x:8742" (the PC's address on the home network), or "" if unknown.
 std::string remote_address();
+// The port the page is on, 0 if it isn't running.
+int remote_port();
 
 } // namespace vt

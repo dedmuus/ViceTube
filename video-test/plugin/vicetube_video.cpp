@@ -57,6 +57,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
 #include <deque>
 #include <mutex>
 #include <string>
@@ -67,11 +68,13 @@
 #include "vise/game_ui.hpp"
 #include "pad_input.hpp"
 #include "remote_server.hpp"
+#include "qrcodegen.hpp"
+#include <shellapi.h>
 
 namespace {
 
 constexpr const char* kName = "vicetube-video";
-constexpr const char* kVersion = "0.7.0";
+constexpr const char* kVersion = "0.8.0";
 constexpr const char* kAuthor = "ViceTube";
 constexpr const char* kPicture = "vicetube_frame";
 constexpr uint32_t kMaxW = 1024;
@@ -208,6 +211,14 @@ std::string json_str(const std::string& j, const char* key)
         if (c == '"') return out;
         if (c == '\\' && i + 1 < j.size()) {
             char n = j[++i];
+            if (n == 'u' && i + 4 < j.size()) {
+                unsigned cp = (unsigned)std::strtoul(j.substr(i + 1, 4).c_str(), nullptr, 16);
+                i += 4;
+                if (cp < 0x80) out += (char)cp;
+                else if (cp < 0x800) { out += (char)(0xC0 | (cp >> 6)); out += (char)(0x80 | (cp & 0x3F)); }
+                else { out += (char)(0xE0 | (cp >> 12)); out += (char)(0x80 | ((cp >> 6) & 0x3F)); out += (char)(0x80 | (cp & 0x3F)); }
+                continue;
+            }
             out += (n == 'n' ? '\n' : n == 't' ? '\t' : n);
         } else out += c;
     }
@@ -1318,6 +1329,165 @@ void VISE_CALL on_volume(void*, vise_str_view_t, vise_str_view_t payload)
     set_volume_from(std::string(payload.data ? payload.data : "", payload.len));
 }
 
+// ---- settings: %LOCALAPPDATA%\ViceTube\settings.txt ----
+struct Settings { bool copy_links = true; bool open_page = true; } g_set;
+
+void load_settings()
+{
+    std::wstring path = g.data + L"settings.txt";
+    FILE* f = _wfopen(path.c_str(), L"r");
+    if (!f) {
+        CreateDirectoryW(g.data.c_str(), nullptr);
+        f = _wfopen(path.c_str(), L"w");
+        if (f) {
+            std::fputs("# ViceTube settings. 1 = on, 0 = off. Restart the game after a change.\n"
+                       "# Copy a YouTube link anywhere = it goes on your TV in the game\n"
+                       "copy_links=1\n"
+                       "# Open the queue page in your browser when the game starts\n"
+                       "open_page=1\n", f);
+            std::fclose(f);
+        }
+        return;
+    }
+    char line[256];
+    while (std::fgets(line, sizeof line, f)) {
+        std::string l(line);
+        auto eq = l.find('=');
+        if (l.empty() || l[0] == '#' || eq == std::string::npos) continue;
+        std::string k = l.substr(0, eq);
+        bool on = l.find('1', eq) != std::string::npos;
+        if (k == "copy_links") g_set.copy_links = on;
+        else if (k == "open_page") g_set.open_page = on;
+    }
+    std::fclose(f);
+}
+
+// ---- copy a YouTube link anywhere -> it goes on the TV ----
+std::thread g_clip;
+std::atomic<bool> g_clip_run{false};
+
+std::string to_utf8(const std::wstring& w)
+{
+    if (w.empty()) return {};
+    int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), nullptr, 0, nullptr, nullptr);
+    std::string s(n, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), s.data(), n, nullptr, nullptr);
+    return s;
+}
+
+std::string clipboard_text()
+{
+    std::string out;
+    if (!OpenClipboard(nullptr)) return out;
+    HANDLE h = GetClipboardData(CF_UNICODETEXT);
+    if (h) {
+        const wchar_t* p = (const wchar_t*)GlobalLock(h);
+        if (p) {
+            std::wstring w(p, wcsnlen(p, 600));
+            GlobalUnlock(h);
+            out = to_utf8(w);
+        }
+    }
+    CloseClipboard();
+    return out;
+}
+
+// The video's name and channel from YouTube's public oEmbed (no sign-in)
+void oembed(const std::string& id, std::string& title, std::string& channel)
+{
+    std::wstring url = L"https://www.youtube.com/oembed?format=json&url=https://www.youtube.com/watch?v=" +
+                       std::wstring(id.begin(), id.end());
+    IStream* st = nullptr;
+    if (FAILED(URLOpenBlockingStreamW(nullptr, url.c_str(), &st, 0, nullptr)) || !st) return;
+    std::string body;
+    char buf[4096];
+    ULONG got = 0;
+    while (body.size() < 65536 && SUCCEEDED(st->Read(buf, sizeof buf, &got)) && got > 0) body.append(buf, got);
+    st->Release();
+    title = json_str(body, "title");
+    channel = json_str(body, "author_name");
+}
+
+std::string remote_command(const std::string& cmd, const std::string& body);
+void to_script(const std::string& json);
+std::string id_from_url(const std::string& u);
+
+void clip_main()
+{
+    HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    DWORD seen = GetClipboardSequenceNumber();   // what was copied before the game started is left alone
+    std::string last_id;
+    ULONGLONG last_at = 0;
+    while (g_clip_run) {
+        Sleep(500);
+        DWORD seq = GetClipboardSequenceNumber();
+        if (seq == seen) continue;
+        seen = seq;
+        std::string t = clipboard_text();
+        while (!t.empty() && (unsigned char)t.back() <= ' ') t.pop_back();
+        size_t a = 0;
+        while (a < t.size() && (unsigned char)t[a] <= ' ') ++a;
+        t = t.substr(a);
+        if (t.size() > 300 || t.find(' ') != std::string::npos) continue;
+        if (t.find("youtube.com/") == std::string::npos && t.find("youtu.be/") == std::string::npos) continue;
+        std::string id = id_from_url(t);
+        if (id.empty()) continue;
+        ULONGLONG now = GetTickCount64();
+        if (id == last_id && now - last_at < 15000) continue;   // copied twice
+        last_id = id;
+        last_at = now;
+        std::string title, channel;
+        oembed(id, title, channel);
+        std::string item = "{\"id\":\"" + id + "\",\"title\":\"" + json_escape(title) + "\",\"channel\":\"" +
+                           json_escape(channel) + "\"}";
+        std::string r = remote_command("add", item);
+        std::string msg = json_str(r, "msg");
+        log(VISE_LOG_INFO, "vicetube-video: a copied YouTube link: " + msg);   // never the link itself
+        to_script("{\"cmd\":\"copied\",\"msg\":\"" + json_escape(msg) + "\",\"title\":\"" + json_escape(title) + "\"}");
+    }
+    if (SUCCEEDED(hr)) CoUninitialize();
+}
+
+// ---- QR code of the queue page, as a game picture (scan it with your phone) ----
+constexpr const char* kQrPicture = "vicetube_qr";
+bool g_qr_done = false;
+
+void qr_step()
+{
+    if (g_qr_done) return;
+    std::string a = vt::remote_address();
+    if (a.empty()) return;
+    get_ui();
+    if (!g.ui_ok) return;
+    g_qr_done = true;
+    try {
+        auto qr = qrcodegen::QrCode::encodeText(a.c_str(), qrcodegen::QrCode::Ecc::MEDIUM);
+        const int n = qr.getSize(), border = 3, sc = 8;
+        const unsigned side = (unsigned)((n + border * 2) * sc);
+        std::vector<uint8_t> px((size_t)side * side * 4, 255);
+        for (unsigned y = 0; y < side; ++y)
+            for (unsigned x = 0; x < side; ++x) {
+                int mx = (int)(x / sc) - border, my = (int)(y / sc) - border;
+                if (mx >= 0 && my >= 0 && mx < n && my < n && qr.getModule(mx, my)) {
+                    uint8_t* p = &px[((size_t)y * side + x) * 4];
+                    p[0] = p[1] = p[2] = 0;
+                }
+            }
+        uint64_t key = 0;
+        vise_status_t st = g.ui.picture_rgba(g.ui.ctx, kQrPicture, side, side, px.data(), px.size(), &key);
+        if (st == VISE_OK) {
+            to_script(std::string("{\"cmd\":\"qr\",\"name\":\"") + kQrPicture + "\"}");
+            log(VISE_LOG_INFO, "vicetube-video: QR code for the queue page ready");
+        } else {
+            log(VISE_LOG_WARN, std::string("vicetube-video: QR picture failed: ") + vise_status_name(st));
+        }
+    } catch (...) {
+        log(VISE_LOG_WARN, "vicetube-video: QR code failed");
+    }
+}
+
+bool g_page_opened = false;
+
 void VISE_CALL on_notv(void*, vise_str_view_t, vise_str_view_t)
 {
     std::lock_guard<std::mutex> lk(g_qmu);
@@ -1328,7 +1498,22 @@ void VISE_CALL on_hello(void*, vise_str_view_t, vise_str_view_t)
 {
     std::string a = vt::remote_address();
     if (!a.empty()) to_script("{\"cmd\":\"address\",\"url\":\"" + a + "\"}");
+    if (g_qr_done) to_script(std::string("{\"cmd\":\"qr\",\"name\":\"") + kQrPicture + "\"}");
 }
+
+// The script says hello once the game world is up: open the queue page then (minimised, so the
+// game keeps the screen; it waits in the taskbar for when you Alt+Tab).
+void VISE_CALL on_script_hello(void* u, vise_str_view_t n, vise_str_view_t p)
+{
+    on_hello(u, n, p);
+    if (g_set.open_page && !g_page_opened && vt::remote_port() > 0) {
+        g_page_opened = true;
+        std::wstring url = L"http://localhost:" + std::to_wstring(vt::remote_port()) + L"/";
+        ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWMINNOACTIVE);
+        log(VISE_LOG_INFO, "vicetube-video: opened the queue page in your browser");
+    }
+}
+
 
 // ---- controller for the phone app ----
 vt::PadReader g_pad;
@@ -1427,6 +1612,7 @@ void VISE_CALL on_tick(void*, double dt)
             g.host->emit_event(g.host->ctx, view(name), vise_str_view_t{body.c_str(), body.size()}, 0);
     }
 
+    qr_step();
     if (!g.active || !g.decoding) return;
 
     // finished?
@@ -1534,10 +1720,11 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
     host->subscribe_event(host->ctx, view("vicetube.search"), &on_search, nullptr, &g.ev_more[4]);
     host->subscribe_event(host->ctx, view("vicetube.prepare"), &on_prepare, nullptr, &g.ev_more[5]);
     host->subscribe_event(host->ctx, view("vicetube.pad_watch"), &on_pad_watch, nullptr, &g.ev_more[6]);
-    host->subscribe_event(host->ctx, view("vicetube.hello"), &on_hello, nullptr, &g.ev_more[7]);
+    host->subscribe_event(host->ctx, view("vicetube.hello"), &on_script_hello, nullptr, &g.ev_more[7]);
     host->subscribe_event(host->ctx, view("vicetube.notv"), &on_notv, nullptr, &g.ev_more[8]);
     host->subscribe_event(host->ctx, view("vicetube.volume"), &on_volume, nullptr, &g.ev_more[9]);
     load_volume();
+    load_settings();
     {
         vt::RemoteHooks h;
         h.search = remote_search;
@@ -1548,6 +1735,11 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
         else log(VISE_LOG_WARN, "vicetube-video: the queue page could not start");
         on_hello(nullptr, view(""), view(""));
     }
+    if (g_set.copy_links) {
+        g_clip_run = true;
+        g_clip = std::thread(clip_main);
+        log(VISE_LOG_INFO, "vicetube-video: copy a YouTube link = it goes on your TV (settings.txt: copy_links)");
+    }
     log(VISE_LOG_INFO, "vicetube-video " + std::string(kVersion) + " loaded");
     return VISE_OK;
 }
@@ -1557,6 +1749,8 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host)
     stop_video();
     vt::remote_stop();
     g_pad.stop();
+    g_clip_run = false;
+    if (g_clip.joinable()) g_clip.join();
     g.search_cancel = true;
     if (g.search.joinable()) g.search.join();
     if (host && host->unregister_tick) host->unregister_tick(host->ctx, g.tick);

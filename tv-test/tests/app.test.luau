@@ -97,3 +97,18 @@ T.test("the queue page's commands reach the TV", function()
     T.truthy(#T.events("vicetube.notv") > 0, "tells the plugin there is no TV")
     T.equal(T.log_count("192.168.1.5"), 0)
 end)
+
+T.test("copied links and the QR picture don't break the app", function()
+    vise.events.emit("vicetube.remote", { cmd = "qr", name = "vicetube_qr" })
+    vise.events.emit("vicetube.remote", { cmd = "copied", msg = "Added to the queue", title = "Big Buck Bunny" })
+    T.wait(100)
+    T.press("NUMPAD8") -- open the app: the footer draws the QR code
+    T.wait(400)
+    T.equal(T.log_count("app: drawing failed"), 0)
+    -- D-pad left/right with nothing on the TV does nothing
+    vise.events.emit("vicetube.pad", { btn = "left" })
+    T.wait(100)
+    T.equal(T.log_count("flipped to the game"), 0)
+    T.press("NUMPAD8")
+    T.wait(200)
+end)
