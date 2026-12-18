@@ -1,4 +1,4 @@
--- ViceTube TV test v0.28 (step 2 of the ViceTube plan).
+-- ViceTube TV test v0.29 (step 2 of the ViceTube plan).
 -- Finds TVs near you and tries to put a test picture on the TV's own screen.
 -- Everything it learns goes to vise.log, lines start with "[ViceTube]".
 --
@@ -1230,6 +1230,8 @@ local app = {
     last_act_at = 0.0,
     said = {} :: { [string]: boolean },
     padq = {} :: { string },
+    pad_watch = false,
+    tv_said = {} :: { [string]: boolean },
     remote_url = "",
     pad_held = 0,
     pad_seen = false,
@@ -1336,7 +1338,6 @@ local function app_open(via_tile: boolean)
     if #app.items == 0 and not app.loading then app_search(HOME_Q, "Home") end
     app.padq = {}
     app.focus_slot = nil
-    pcall(vise.events.emit, "vicetube.pad_watch", { on = true })
     if not app.said["padinfo"] then
         app.said["padinfo"] = true
         local function q(f: any): string
@@ -1366,7 +1367,6 @@ end
 local function app_close()
     app.open = false
     pcall(vise.gameui.phone.overlay_set, 0x56544245, false)
-    pcall(vise.events.emit, "vicetube.pad_watch", { on = false })
     app.padq = {}
     log("app: closed")
 end
@@ -1953,7 +1953,38 @@ local function glass_tick(dt: number)
 end
 
 local font_wait = 0.0
+-- The game's own TV volume/channel controls (D-pad) while ViceTube is on the TV
+-- crashed the game once: keep the D-pad's script/menu actions away from the TV
+-- while watching (the phone's own button is left alone), and note which
+-- actions the D-pad shows up as, to find the TV's exact ones.
+local TV_GUARD = { "INPUT_SCRIPT_PAD_UP", "INPUT_SCRIPT_PAD_DOWN", "INPUT_SCRIPT_PAD_LEFT", "INPUT_SCRIPT_PAD_RIGHT",
+    "INPUT_FRONTEND_UP", "INPUT_FRONTEND_DOWN", "INPUT_GAME_MENU_UP", "INPUT_GAME_MENU_DOWN",
+    "INPUT_SCRIPT_RUP", "INPUT_SCRIPT_RLEFT" }
+local TV_GUARD_H: { { h: number, name: string } } = {}
+for _, n in ipairs(TV_GUARD) do table.insert(TV_GUARD_H, { h = vise.joaat(n), name = n }) end
+
+local function tv_guard()
+    for _, a in ipairs(TV_GUARD_H) do
+        for _, pad in ipairs({ 0, 2 }) do
+            if not app.tv_said[a.name] then
+                local ok, r = call("PAD::IS_CONTROL_PRESSED", "i32,u32->b", pad, a.h)
+                if ok and r == true then
+                    app.tv_said[a.name] = true
+                    log("tv: a button showed up as " .. a.name .. "@" .. pad .. " (kept from the game while ViceTube is on)")
+                end
+            end
+            call("PAD::DISABLE_CONTROL_ACTION", "i32,u32,b->", pad, a.h, false)
+        end
+    end
+end
+
 local function app_tick(dt: number)
+    local want_pad = app.open or chan.on
+    if want_pad ~= app.pad_watch then
+        app.pad_watch = want_pad
+        pcall(vise.events.emit, "vicetube.pad_watch", { on = want_pad })
+    end
+    if chan.on and not app.open then tv_guard() end
     icon_step()
     tile_step()
     if app.tile ~= nil then
@@ -2035,6 +2066,10 @@ pcall(vise.events.on, "vicetube.pad", function(p: any)
     if type(p.held) == "number" then app.pad_held = p.held end
     if type(p.btn) == "string" and app.open and not app.kb_open and #app.padq < 8 then
         table.insert(app.padq, p.btn)
+    elseif type(p.btn) == "string" and not app.open and chan.on then
+        -- watching TV: D-pad up / down = ViceTube volume
+        if p.btn == "up" then pcall(vise.events.emit, "vicetube.volume", { step = 0.05 })
+        elseif p.btn == "down" then pcall(vise.events.emit, "vicetube.volume", { step = -0.05 }) end
     end
 end)
 
@@ -2051,6 +2086,8 @@ pcall(vise.events.on, "vicetube.remote", function(p: any)
     elseif p.cmd == "stop" then
         app.now = nil
         if chan.on then chan_off(false) end
+    elseif p.cmd == "volume" and type(p.v) == "number" then
+        pcall(vise.subtitle.show, string.format("ViceTube volume %d%%", math.floor(p.v * 100 + 0.5)), 1500)
     elseif p.cmd == "address" and type(p.url) == "string" then
         app.remote_url = p.url
         if not app.said["remote_url"] then
@@ -2089,7 +2126,7 @@ vise.on_tick(function(dt: number)
         started = true
         local ok, r = call("HUD::GET_DEFAULT_SCRIPT_RENDERTARGET_RENDER_ID", "->i32")
         if ok and type(r) == "number" then default_rid = r end
-        log(string.format("loaded v0.28: %d models in list, default render id %d. NUMPAD1 look, NUMPAD5 near, NUMPAD4 old scan, NUMPAD2 screen test, NUMPAD3 ViceTube + YouTube test, NUMPAD9 ViceTube + clip, NUMPAD8 phone app, NUMPAD7 phone drawing way, NUMPAD6 single ways, NUMPAD0 stop", (if load_catalog() then MODEL_COUNT else 0), default_rid))
+        log(string.format("loaded v0.29: %d models in list, default render id %d. NUMPAD1 look, NUMPAD5 near, NUMPAD4 old scan, NUMPAD2 screen test, NUMPAD3 ViceTube + YouTube test, NUMPAD9 ViceTube + clip, NUMPAD8 phone app, NUMPAD7 phone drawing way, NUMPAD6 single ways, NUMPAD0 stop", (if load_catalog() then MODEL_COUNT else 0), default_rid))
     end
     local I = vise.input
     if I.just_pressed("NUMPAD1") then look() end

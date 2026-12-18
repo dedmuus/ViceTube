@@ -17,6 +17,8 @@
 //                   (DualSense / DS4 over USB or Bluetooth, Xbox-style pads)
 //   vicetube.hello  (script loaded) -> vicetube.remote {"cmd":"address","url":".."}
 //   vicetube.notv   (script found no TV for a queued video)
+//   vicetube.volume payload: {"v":0.5} or {"step":0.1}   ViceTube volume (saved), answered with
+//                   vicetube.remote {"cmd":"volume","v":..}
 //   vicetube.space  payload: {"gain":1,"pan":0,"dull":0}   where the TV is from the camera:
 //                   gain 0..1, pan -1 (left) .. 1 (right), dull 0..1 (far / other room)
 // The sound is mixed to one speaker (the TV), panned, filtered like a TV
@@ -69,7 +71,7 @@
 namespace {
 
 constexpr const char* kName = "vicetube-video";
-constexpr const char* kVersion = "0.6.0";
+constexpr const char* kVersion = "0.7.0";
 constexpr const char* kAuthor = "ViceTube";
 constexpr const char* kPicture = "vicetube_frame";
 constexpr uint32_t kMaxW = 1024;
@@ -77,7 +79,7 @@ constexpr uint32_t kMaxH = 576;
 constexpr size_t kMaxFrames = 45;       // video frames decoded ahead (~1.5 s)
 constexpr double kAudioAhead = 2.0;     // seconds of sound decoded ahead (normal)
 constexpr double kAudioHardCap = 12.0;  // never more than this
-constexpr float kVolume = 0.8f;
+constexpr float kVolume = 1.0f;  // Windows mixer level; the ViceTube volume is g.volume
 
 vise_str_view_t view(const char* s) { return vise_str_view_t{s, std::strlen(s)}; }
 
@@ -92,7 +94,7 @@ struct State {
     vise_handle_t tick{};
     vise_handle_t ev_play{};
     vise_handle_t ev_stop{};
-    vise_handle_t ev_more[9]{};
+    vise_handle_t ev_more[10]{};
     std::thread search;
     std::atomic<bool> search_cancel{false};
     std::wstring thumbs; // VODKA/scripts/vicetube_cache/
@@ -137,6 +139,7 @@ struct State {
     LARGE_INTEGER pause_t0{};
     std::atomic<float> bright{0.35f};
     std::atomic<float> sp_gain{1.0f}, sp_pan{0.0f}, sp_dull{0.0f};
+    std::atomic<float> volume{0.5f};   // ViceTube volume 0..1 (D-pad, queue page), kept in %LOCALAPPDATA%\ViceTube\volume.txt
 
     std::mutex msg_mu;
     std::vector<std::string> pending_events; // sent on the next tick
@@ -489,7 +492,7 @@ void audio_loop(WAVEFORMATEX* wfx)
                     if (SUCCEEDED(render->GetBuffer(n, &dst))) {
                         float* f = (float*)dst;
                         // targets
-                        float gain = std::clamp((float)g.sp_gain, 0.0f, 1.0f);
+                        float gain = std::clamp((float)g.sp_gain, 0.0f, 1.0f) * std::clamp((float)g.volume, 0.0f, 1.0f);
                         float pan = std::clamp((float)g.sp_pan, -1.0f, 1.0f);
                         float ang = (pan + 1.0f) * 0.25f * 3.14159265f; // equal power
                         float tl = gain * std::cos(ang) * 1.41f, tr = gain * std::sin(ang) * 1.41f;
@@ -1186,7 +1189,9 @@ std::string remote_state()
         q += item_json(it);
     }
     std::string now = g_now.id.empty() ? "null" : item_json(g_now);
-    return "{\"now\":" + now + ",\"state\":\"" + g_now_state + "\",\"queue\":[" + q + "]}";
+    char vol[32];
+    std::snprintf(vol, sizeof vol, "%.2f", (double)g.volume);
+    return "{\"now\":" + now + ",\"state\":\"" + g_now_state + "\",\"volume\":" + vol + ",\"queue\":[" + q + "]}";
 }
 
 std::string remote_search(const std::string& q)
@@ -1208,6 +1213,8 @@ std::string remote_search(const std::string& q)
     if (ids.empty()) r += ",\"why\":\"" + json_escape(code == 0 ? "nothing found" : ytdlp_problem(out)) + "\"";
     return r + "}";
 }
+
+void set_volume_from(const std::string& j);
 
 std::string remote_command(const std::string& cmd, const std::string& body)
 {
@@ -1249,6 +1256,7 @@ std::string remote_command(const std::string& cmd, const std::string& body)
         to_script("{\"cmd\":\"stop\"}");
         return "{}";
     }
+    if (cmd == "volume") { set_volume_from(body); return "{}"; }
     return msg("Unknown command");
 }
 
@@ -1275,6 +1283,39 @@ void note_video_state(const std::string& ev)
     if (st == "playing" && g_now_state == "paused") return;
     g_now_state = st;
     if (st == "ended" || st == "error") advance_locked();
+}
+
+void save_volume()
+{
+    CreateDirectoryW(g.data.c_str(), nullptr);
+    FILE* f = _wfopen((g.data + L"volume.txt").c_str(), L"w");
+    if (f) { std::fprintf(f, "%.2f\n", (double)g.volume); std::fclose(f); }
+}
+
+void load_volume()
+{
+    FILE* f = _wfopen((g.data + L"volume.txt").c_str(), L"r");
+    if (!f) return;
+    double v = -1;
+    if (std::fscanf(f, "%lf", &v) == 1 && v >= 0 && v <= 1) g.volume = (float)v;
+    std::fclose(f);
+}
+
+// {"v":0.4} sets, {"step":0.1} changes. Tells the script so it can show the level.
+void set_volume_from(const std::string& j)
+{
+    double v = json_num(j, "v", -1);
+    double step = json_num(j, "step", 0);
+    float nv = v >= 0 ? (float)v : (float)g.volume + (float)step;
+    nv = std::round(std::clamp(nv, 0.0f, 1.0f) * 20.0f) / 20.0f;
+    g.volume = nv;
+    save_volume();
+    to_script("{\"cmd\":\"volume\",\"v\":" + std::to_string(nv) + "}");
+}
+
+void VISE_CALL on_volume(void*, vise_str_view_t, vise_str_view_t payload)
+{
+    set_volume_from(std::string(payload.data ? payload.data : "", payload.len));
 }
 
 void VISE_CALL on_notv(void*, vise_str_view_t, vise_str_view_t)
@@ -1495,6 +1536,8 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
     host->subscribe_event(host->ctx, view("vicetube.pad_watch"), &on_pad_watch, nullptr, &g.ev_more[6]);
     host->subscribe_event(host->ctx, view("vicetube.hello"), &on_hello, nullptr, &g.ev_more[7]);
     host->subscribe_event(host->ctx, view("vicetube.notv"), &on_notv, nullptr, &g.ev_more[8]);
+    host->subscribe_event(host->ctx, view("vicetube.volume"), &on_volume, nullptr, &g.ev_more[9]);
+    load_volume();
     {
         vt::RemoteHooks h;
         h.search = remote_search;
