@@ -1,4 +1,4 @@
--- ViceTube TV test v0.32 (step 2 of the ViceTube plan).
+-- ViceTube TV test v0.33 (step 2 of the ViceTube plan).
 -- Finds TVs near you and tries to put a test picture on the TV's own screen.
 -- Everything it learns goes to vise.log, lines start with "[ViceTube]".
 --
@@ -136,7 +136,7 @@ local FRAME_NAME = "vicetube_frame"
 local FRAME_KEY = vise.mm3_64(FRAME_NAME)
 local video = { state = "none", why = "" }
 local card_row = 0
-local chan = { on = false, rt = 0, card = nil :: string?, tv = nil :: string?, tvs = {} :: { string }, tv_live = {} :: { [string]: boolean }, next_check = 0.0, lent = false, next_pick = 0.0, free_at = 0.0, logged = false, user_paused = false, tuned = true, flip = 0, flip_at = 0.0, near = false, snap_at = 0.0, snap_dir = "" }
+local chan = { on = false, rt = 0, card = nil :: string?, tv = nil :: string?, tvs = {} :: { string }, tv_live = {} :: { [string]: boolean }, next_check = 0.0, lent = false, next_pick = 0.0, free_at = 0.0, logged = false, user_paused = false, tuned = true, flip = 0, flip_at = 0.0, near = false, pos = 0, entry = "right", nch = 3, snap_at = 0.0, snap_dir = "" }
 
 local MODES = {
     { mode = "ours", label = "our picture" },
@@ -1038,6 +1038,19 @@ local function find_tv(): (string?, { string })
     return best, all
 end
 
+-- How many channels the game's TV has (Moose counted): Y apartments 4, most places 3.
+local TV_CHANNELS: { [string]: number } = {
+    ["0x2EDB4C399C8BFAD6"] = 4,
+    ["0xD7D2BDD6378113FE"] = 4,
+}
+local function tv_channels(tv: string): number
+    local ok, m = call("ENTITY::GET_ENTITY_MODEL", "h->u64", tv)
+    local n = if ok then TV_CHANNELS[string.upper(string.gsub(tostring(m), "^0x", ""))] else nil
+    if n == nil and ok then n = TV_CHANNELS["0x" .. string.upper(string.gsub(tostring(m), "^0[xX]", ""))] end
+    log("channel: this TV has " .. tostring(n or 3) .. " game channels (model " .. tostring(m) .. ")")
+    return n or 3
+end
+
 local function chan_on(src: any)
     local ent, _all = find_tv()
     local all: { string } = if ent then { ent :: string } else {} -- one TV: the one in your room
@@ -1072,6 +1085,8 @@ local function chan_on(src: any)
     chan.on = true
     chan.tuned = true
     chan.flip = 0
+    chan.pos, chan.entry = 0, "right" -- ViceTube sits just before the channel you were watching
+    chan.nch = tv_channels(ent :: string)
     pause_binks()
     video.state = "asked"
     local oke, err = pcall(vise.events.emit, "vicetube.play", src)
@@ -1434,6 +1449,7 @@ local function cast(item: any)
     chan.user_paused = false
     if chan.on then
         video.state = "asked"
+        if not chan.tuned then chan.pos, chan.entry = 0, "right" end
         chan_tune(true)
         pcall(vise.events.emit, "vicetube.play", { url = url, title = item.title, channel = item.channel, dur = item.dur })
     else
@@ -2031,6 +2047,11 @@ for _, n in ipairs(TV_GUARD) do table.insert(TV_GUARD_H, { h = vise.joaat(n), na
 
 local function tv_guard()
     for _, a in ipairs(TV_GUARD_H) do
+        -- left/right: only the way you came onto ViceTube (the game already moved that way);
+        -- the other way goes to the game, which takes it back to the channel before
+        local skip = (a.name == "INPUT_SCRIPT_PAD_LEFT" and chan.entry ~= "left")
+            or (a.name == "INPUT_SCRIPT_PAD_RIGHT" and chan.entry ~= "right")
+        if skip then continue end
         for _, pad in ipairs({ 0, 2 }) do
             if not app.tv_said[a.name] then
                 local ok, r = call("PAD::IS_CONTROL_PRESSED", "i32,u32->b", pad, a.h)
@@ -2163,15 +2184,22 @@ pcall(vise.events.on, "vicetube.pad", function(p: any)
         if (p.btn == "left" or p.btn == "right") and clock_ms >= chan.flip_at then
             chan.flip_at = clock_ms + 350 -- a held button repeats: one flip per press
             chan.snap_at, chan.snap_dir = clock_ms + 1200, p.btn -- learn: which game movie is on now
-            local d = if p.btn == "right" then 1 else -1
+            -- ViceTube is slot 0 of a ring: 0 = ViceTube, 1..n = the game's channels
+            -- (1 = the one after ViceTube, n = the one before it)
+            local n = chan.nch
             if chan.tuned then
+                chan.pos = if p.btn == "right" then 1 else n
                 chan_tune(false)
-                chan.flip = d
             else
-                chan.flip += d
-                log("channel: game channel flip " .. p.btn .. " (" .. chan.flip .. " from ViceTube)")
-                if chan.flip == 0 then chan_tune(true) end
+                chan.pos += if p.btn == "right" then 1 else -1
+                if chan.pos > n or chan.pos < 1 then
+                    chan.pos = 0
+                    chan.entry = p.btn -- the game moved too; it must not move again on the way out this way
+                    chan_tune(true)
+                end
             end
+            log(string.format("channel: flip %s -> %s (ring of %d)", p.btn,
+                if chan.pos == 0 then "ViceTube" else "game channel " .. chan.pos, n + 1))
         elseif chan.tuned and p.btn == "up" then pcall(vise.events.emit, "vicetube.volume", { step = 0.05 })
         elseif chan.tuned and p.btn == "down" then pcall(vise.events.emit, "vicetube.volume", { step = -0.05 }) end
     end
@@ -2235,7 +2263,7 @@ vise.on_tick(function(dt: number)
         started = true
         local ok, r = call("HUD::GET_DEFAULT_SCRIPT_RENDERTARGET_RENDER_ID", "->i32")
         if ok and type(r) == "number" then default_rid = r end
-        log(string.format("loaded v0.32: %d models in list, default render id %d. NUMPAD1 look, NUMPAD5 near, NUMPAD4 old scan, NUMPAD2 screen test, NUMPAD3 ViceTube + YouTube test, NUMPAD9 ViceTube + clip, NUMPAD8 phone app, NUMPAD7 phone drawing way, NUMPAD6 single ways, NUMPAD0 stop", (if load_catalog() then MODEL_COUNT else 0), default_rid))
+        log(string.format("loaded v0.33: %d models in list, default render id %d. NUMPAD1 look, NUMPAD5 near, NUMPAD4 old scan, NUMPAD2 screen test, NUMPAD3 ViceTube + YouTube test, NUMPAD9 ViceTube + clip, NUMPAD8 phone app, NUMPAD7 phone drawing way, NUMPAD6 single ways, NUMPAD0 stop", (if load_catalog() then MODEL_COUNT else 0), default_rid))
     end
     local I = vise.input
     if I.just_pressed("NUMPAD1") then look() end
