@@ -1,4 +1,4 @@
--- ViceTube TV test v0.18 (step 2 of the ViceTube plan).
+-- ViceTube TV test v0.19 (step 2 of the ViceTube plan).
 -- Finds TVs near you and tries to put a test picture on the TV's own screen.
 -- Everything it learns goes to vise.log, lines start with "[ViceTube]".
 --
@@ -1043,6 +1043,11 @@ local app = {
     last_act = "",
     last_act_at = 0.0,
     said = {} :: { [string]: boolean },
+    padq = {} :: { string },
+    pad_held = 0,
+    pad_seen = false,
+    focus_slot = nil :: number?,
+    focus_said = 0,
     status = "",
     status_until = 0.0,
     prepared = false,
@@ -1066,24 +1071,27 @@ local function chips(): { string }
     return list
 end
 
--- The phone tile's icon: a red rounded square with a white play triangle
+-- The phone tile's icon: a round red badge with a white play triangle
+-- (round like the game's own tiles; the edge is smoothed)
 local function icon_step()
     if app.icon ~= nil or app.icon_row >= ICON_S then return end
     if app.icon_buf == nil then app.icon_buf = buffer.create(ICON_S * ICON_S * 4) end
     local buf = app.icon_buf :: buffer
     local c = (ICON_S - 1) / 2
+    local rad = ICON_S / 2 - 1
     local last = math.min(app.icon_row + 16, ICON_S) - 1
     for y = app.icon_row, last do
         for x = 0, ICON_S - 1 do
             local r, g, b, a = 0, 0, 0, 0
-            local dx, dy = math.abs(x - c), math.abs(y - c)
-            local inside = true
-            if dx > 18 and dy > 18 then inside = (dx - 18) ^ 2 + (dy - 18) ^ 2 <= 13 * 13 end
-            if dx > 31 or dy > 31 then inside = false end
-            if inside then
-                r, g, b, a = 235, 30, 40, 255
-                local tx = x - 24
-                if tx >= 0 and tx <= 20 and dy <= 12 - tx * 12 / 20 then
+            local dx, dy = x - c, y - c
+            local d = math.sqrt(dx * dx + dy * dy)
+            local cover = math.clamp(rad - d + 0.5, 0, 1)
+            if cover > 0 then
+                r, g, b = 235, 30, 40
+                a = math.floor(255 * cover + 0.5)
+                -- triangle pointing right, a little right of centre
+                local tx = x - (c - 8)
+                if tx >= 0 and tx <= 22 and math.abs(dy) <= 13 - tx * 13 / 22 then
                     r, g, b = 255, 255, 255
                 end
             end
@@ -1139,12 +1147,26 @@ local function app_open(via_tile: boolean)
     app.screen = "list"
     pcall(vise.gameui.phone.overlay_set, 0x56544245, true, "ViceTube")
     if #app.items == 0 and not app.loading then app_search(HOME_Q, "Home") end
+    app.padq = {}
+    app.focus_slot = nil
+    pcall(vise.events.emit, "vicetube.pad_watch", { on = true })
+    if not app.said["padinfo"] then
+        app.said["padinfo"] = true
+        local function q(f: any): string
+            local ok, v = pcall(f)
+            return tostring(if ok then v else "?")
+        end
+        log("app: VISE pad: backend " .. q(vise.input.pad_backend) .. ", type " .. q(vise.input.pad_type)
+            .. ", connected " .. q(vise.input.pad_connected))
+    end
     log("app: opened" .. (if via_tile then " from the phone" else " with NUMPAD8"))
 end
 
 local function app_close()
     app.open = false
     pcall(vise.gameui.phone.overlay_set, 0x56544245, false)
+    pcall(vise.events.emit, "vicetube.pad_watch", { on = false })
+    app.padq = {}
     log("app: closed")
 end
 
@@ -1206,6 +1228,7 @@ end
 -- The phone's own actions come first: while our app is up we read them and
 -- switch them off, so the stock phone under us doesn't move.
 local ACT_ORDER = { "up", "down", "left", "right", "accept", "back" }
+local PAD_BITS = { "up", "down", "left", "right", "accept", "back", "alt", "extra" }
 local ACT_NAMES: { [string]: { string } } = {
     up = { "INPUT_CELLPHONE_UP", "INPUT_PHONE_UP", "INPUT_GAME_MENU_UP", "INPUT_SCRIPT_PAD_UP", "INPUT_FRONTEND_UP", "INPUT_UI_UP" },
     down = { "INPUT_CELLPHONE_DOWN", "INPUT_PHONE_DOWN", "INPUT_GAME_MENU_DOWN", "INPUT_SCRIPT_PAD_DOWN", "INPUT_FRONTEND_DOWN", "INPUT_UI_DOWN" },
@@ -1247,9 +1270,42 @@ local ACT_PAD: { [string]: string } = {
     up = "DPAD_UP", down = "DPAD_DOWN", left = "DPAD_LEFT", right = "DPAD_RIGHT", accept = "A", back = "B",
 }
 
+-- The home grid under our app still moves its focus when the D-pad is
+-- pressed: a move of 1 slot is left/right, 4 slots is up/down. Used only until
+-- the plugin's controller reader has been heard from.
+local function focus_action(): string?
+    local ok, st = pcall(vise.gameui.phone.screen_state)
+    if not ok or type(st) ~= "table" then return nil end
+    local slot = st.focused_slot
+    if type(slot) ~= "number" then return nil end
+    local was = app.focus_slot
+    app.focus_slot = slot
+    if was == nil or slot == was then return nil end
+    if app.focus_said < 12 then
+        app.focus_said += 1
+        log(string.format("app: phone focus slot %d -> %d (%s, home %s)", was, slot, tostring(st.focused_app_kind), tostring(st.home_active)))
+    end
+    local d = slot - was
+    if d == 1 or d == -3 then return "right" end
+    if d == -1 or d == 3 then return "left" end
+    if d >= 4 then return "down" end
+    if d <= -4 then return "up" end
+    return nil
+end
+
 local function read_action(): string?
     local hit: string? = nil
     local how = ""
+    if #app.padq > 0 then
+        hit = table.remove(app.padq, 1)
+        how = "the controller (plugin)"
+    end
+    if hit == nil and not app.pad_seen then
+        local f = focus_action()
+        if f ~= nil then hit, how = f, "the phone's focus" end
+    elseif app.pad_seen then
+        focus_action() -- keep the slot current
+    end
     for _, name in ipairs(ACT_ORDER) do
         local down = false
         local which = ""
@@ -1280,7 +1336,7 @@ local function read_action(): string?
     if hit == nil then return nil end
     -- one press can show up from two sources a tick apart
     local now = clock_ms
-    if hit == app.last_act and now - app.last_act_at < 120 then return nil end
+    if how ~= "the controller (plugin)" and hit == app.last_act and now - app.last_act_at < 120 then return nil end
     app.last_act, app.last_act_at = hit, now
     local said_key = hit .. how
     if not app.said[said_key] then
@@ -1669,7 +1725,29 @@ local function app_tick(dt: number)
     end
     if app.kb_open or app.kb_linger > 0 then
         local okui, UI = pcall(require, "ui_kit")
-        if okui and type(UI) == "table" then pcall(UI.tick, dt) end
+        if okui and type(UI) == "table" then
+            local In = UI.input
+            if app.pad_seen and type(In) == "table" and type(In.set_test) == "function" then
+                -- the kit can't see a DualSense here: give it the plugin's buttons (+ arrows/Enter/Backspace)
+                local held = {}
+                for i, n in ipairs(PAD_BITS) do
+                    held[n] = bit32.band(app.pad_held, bit32.lshift(1, i - 1)) ~= 0
+                end
+                local function kd(k: string): boolean
+                    local ok, r = pcall(vise.input.is_down, k)
+                    return ok and r == true
+                end
+                held.up = held.up or kd("UP")
+                held.down = held.down or kd("DOWN")
+                held.left = held.left or kd("LEFT")
+                held.right = held.right or kd("RIGHT")
+                held.accept = held.accept or kd("RETURN")
+                held.back = held.back or kd("BACK")
+                pcall(In.set_test, held)
+            end
+            pcall(UI.tick, dt)
+            if not app.kb_open and type(In) == "table" and type(In.set_test) == "function" then pcall(In.set_test, nil) end
+        end
         if not app.kb_open then app.kb_linger -= 1 end
         return
     end
@@ -1703,6 +1781,18 @@ local function app_tick(dt: number)
     glass_tick(dt)
 end
 
+pcall(vise.events.on, "vicetube.pad", function(p: any)
+    if type(p) ~= "table" then return end
+    if not app.pad_seen then
+        app.pad_seen = true
+        log("app: the plugin reads the controller")
+    end
+    if type(p.held) == "number" then app.pad_held = p.held end
+    if type(p.btn) == "string" and app.open and not app.kb_open and #app.padq < 8 then
+        table.insert(app.padq, p.btn)
+    end
+end)
+
 pcall(vise.events.on, "vicetube.results", function(p: any)
     if type(p) ~= "table" then return end
     app.loading = false
@@ -1730,7 +1820,7 @@ vise.on_tick(function(dt: number)
         started = true
         local ok, r = call("HUD::GET_DEFAULT_SCRIPT_RENDERTARGET_RENDER_ID", "->i32")
         if ok and type(r) == "number" then default_rid = r end
-        log(string.format("loaded v0.18: %d models in list, default render id %d. NUMPAD1 look, NUMPAD5 near, NUMPAD4 old scan, NUMPAD2 screen test, NUMPAD3 ViceTube + YouTube test, NUMPAD9 ViceTube + clip, NUMPAD8 phone app, NUMPAD7 phone drawing way, NUMPAD6 single ways, NUMPAD0 stop", (if load_catalog() then MODEL_COUNT else 0), default_rid))
+        log(string.format("loaded v0.19: %d models in list, default render id %d. NUMPAD1 look, NUMPAD5 near, NUMPAD4 old scan, NUMPAD2 screen test, NUMPAD3 ViceTube + YouTube test, NUMPAD9 ViceTube + clip, NUMPAD8 phone app, NUMPAD7 phone drawing way, NUMPAD6 single ways, NUMPAD0 stop", (if load_catalog() then MODEL_COUNT else 0), default_rid))
     end
     local I = vise.input
     if I.just_pressed("NUMPAD1") then look() end

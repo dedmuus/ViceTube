@@ -13,6 +13,8 @@
 //   vicetube.look   payload: {"bright":0.6}   picture brightness (0.1 .. 1.5)
 //   vicetube.search payload: {"q":"cats","thumbs":true}   YouTube search (15 results)
 //   vicetube.prepare  (cache allowed) copies Windows Segoe UI fonts into scripts/vicetube_cache
+//   vicetube.pad_watch payload: {"on":true}   read the controller for the phone app
+//                   (DualSense / DS4 over USB or Bluetooth, Xbox-style pads)
 //   vicetube.space  payload: {"gain":1,"pan":0,"dull":0}   where the TV is from the camera:
 //                   gain 0..1, pan -1 (left) .. 1 (right), dull 0..1 (far / other room)
 // The sound is mixed to one speaker (the TV), panned, filtered like a TV
@@ -21,6 +23,8 @@
 //   vicetube.results payload: {"q":"..","items":[{"id","title","channel","dur"}],"why":".."}
 //   vicetube.thumb   payload: {"id":".."}   scripts/vicetube_cache/<id>.jpg is ready
 //   vicetube.ready   payload: {"fonts":2}   fonts copied (after vicetube.prepare)
+//   vicetube.pad     payload: {"btn":"up"|"down"|"left"|"right"|"accept"|"back"|"alt"|"extra"}
+//                    or {"held":N} (bits: up,down,left,right,accept,back,alt,extra)  (while watching)
 //   vicetube.video  payload: {"state":"loading"|"playing"|"ended"|"stopped"|"error", "w":..,"h":..,"why":".."}
 //
 // YouTube links are turned into a direct video link by yt-dlp.exe (with
@@ -55,11 +59,12 @@
 
 #include <vise.h>
 #include "vise/game_ui.hpp"
+#include "pad_input.hpp"
 
 namespace {
 
 constexpr const char* kName = "vicetube-video";
-constexpr const char* kVersion = "0.4.0";
+constexpr const char* kVersion = "0.5.0";
 constexpr const char* kAuthor = "ViceTube";
 constexpr const char* kPicture = "vicetube_frame";
 constexpr uint32_t kMaxW = 1024;
@@ -82,7 +87,7 @@ struct State {
     vise_handle_t tick{};
     vise_handle_t ev_play{};
     vise_handle_t ev_stop{};
-    vise_handle_t ev_more[6]{};
+    vise_handle_t ev_more[7]{};
     std::thread search;
     std::atomic<bool> search_cancel{false};
     std::wstring thumbs; // VODKA/scripts/vicetube_cache/
@@ -1087,8 +1092,72 @@ void VISE_CALL on_space(void*, vise_str_view_t, vise_str_view_t payload)
     g.sp_dull = (float)std::clamp(json_num(j, "dull", g.sp_dull), 0.0, 1.0);
 }
 
+// ---- controller for the phone app ----
+vt::PadReader g_pad;
+bool g_pad_watch = false;
+constexpr int kPadN = 8;
+bool g_pad_prev[kPadN] = {};
+double g_pad_hold[kPadN] = {};
+double g_pad_quiet = 0;   // ignore buttons held when watching starts
+bool g_pad_said = false;
+unsigned g_pad_held_sent = 0;
+
+void VISE_CALL on_pad_watch(void*, vise_str_view_t, vise_str_view_t payload)
+{
+    std::string j(payload.data ? payload.data : "", payload.len);
+    bool on = j.find("true") != std::string::npos;
+    if (on && !g_pad_watch) {
+        g_pad.start();
+        g_pad_quiet = 0.15;
+        for (int i = 0; i < kPadN; ++i) { g_pad_prev[i] = true; g_pad_hold[i] = 0; }
+        g_pad_held_sent = 0;
+        log(VISE_LOG_INFO, "vicetube-video: reading the controller for the app");
+    }
+    g_pad_watch = on;
+}
+
+// Sends {"btn":"up"} on each press (directions repeat while held) and
+// {"held":N} when the set of held buttons changes (bit i = names[i]).
+void pad_tick(double dt)
+{
+    if (!g_pad_watch) return;
+    vt::MenuButtons m = g_pad.poll();
+    const bool now[kPadN] = {m.up, m.down, m.left, m.right, m.accept, m.back, m.alt, m.extra};
+    static const char* names[kPadN] = {"up", "down", "left", "right", "accept", "back", "alt", "extra"};
+    if (g_pad_quiet > 0) {
+        g_pad_quiet -= dt;
+        for (int i = 0; i < kPadN; ++i) g_pad_prev[i] = g_pad_prev[i] && now[i];
+        return;
+    }
+    if (!g_pad_said && g_pad.seen()) {
+        g_pad_said = true;
+        log(VISE_LOG_INFO, std::string("vicetube-video: controller: ") + g_pad.sources());
+    }
+    auto send = [](const std::string& b) {
+        if (g.host->emit_event)
+            g.host->emit_event(g.host->ctx, view("vicetube.pad"), vise_str_view_t{b.c_str(), b.size()}, 0);
+    };
+    unsigned held = 0;
+    for (int i = 0; i < kPadN; ++i) {
+        if (now[i]) held |= 1u << i;
+        bool fire = false;
+        if (now[i] && !g_pad_prev[i]) { fire = true; g_pad_hold[i] = 0; }
+        else if (now[i] && i < 4) {
+            g_pad_hold[i] += dt;
+            if (g_pad_hold[i] > 0.45) { fire = true; g_pad_hold[i] = 0.45 - 0.12; }
+        }
+        g_pad_prev[i] = now[i];
+        if (fire) send(std::string("{\"btn\":\"") + names[i] + "\"}");
+    }
+    if (held != g_pad_held_sent) {
+        g_pad_held_sent = held;
+        send("{\"held\":" + std::to_string(held) + "}");
+    }
+}
+
 void VISE_CALL on_tick(void*, double dt)
 {
+    pad_tick(dt);
     // the game stops ticking in the pause menu: move the wall clock past the gap
     {
         LARGE_INTEGER qn, qf;
@@ -1223,6 +1292,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
     host->subscribe_event(host->ctx, view("vicetube.space"), &on_space, nullptr, &g.ev_more[3]);
     host->subscribe_event(host->ctx, view("vicetube.search"), &on_search, nullptr, &g.ev_more[4]);
     host->subscribe_event(host->ctx, view("vicetube.prepare"), &on_prepare, nullptr, &g.ev_more[5]);
+    host->subscribe_event(host->ctx, view("vicetube.pad_watch"), &on_pad_watch, nullptr, &g.ev_more[6]);
     log(VISE_LOG_INFO, "vicetube-video " + std::string(kVersion) + " loaded");
     return VISE_OK;
 }
@@ -1230,6 +1300,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
 VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host)
 {
     stop_video();
+    g_pad.stop();
     g.search_cancel = true;
     if (g.search.joinable()) g.search.join();
     if (host && host->unregister_tick) host->unregister_tick(host->ctx, g.tick);

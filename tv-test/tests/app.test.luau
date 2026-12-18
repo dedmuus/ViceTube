@@ -49,3 +49,36 @@ T.test("phone app searches, opens a video and casts it", function()
     T.press("NUMPAD8")
     T.wait(200)
 end)
+
+T.test("the controller (read by the plugin) moves the app and Back closes it", function()
+    T.fake("PLAYER::PLAYER_PED_ID", "h", 1)
+    T.fake("ENTITY::GET_ENTITY_COORDS", "v3", 10, 20, 30)
+    T.fake("GRAPHICS::_ALLOCATE_RENDER_TARGET", "i32", 77)
+    T.fake("ENTITY::_GET_ENTITY_ATTACHED_TO_PED_RIGHT_HAND", "h", 5)
+    T.fake("ENTITY::_GET_RENDERTARGET_HASH_OF_ENTITY", "u32", 0xA928F050)
+    T.wait(500)
+    T.press("NUMPAD8")
+    T.wait(300)
+    local w = T.events("vicetube.pad_watch")
+    T.truthy(#w > 0 and w[#w].payload.on == true, "asks the plugin to read the controller")
+    T.logged("VISE pad: backend")
+    vise.events.emit("vicetube.results", { q = "x", items = {
+        { id = "aqz-KE-bpKQ", title = "Big Buck Bunny", channel = "Blender", dur = 635 },
+    } })
+    T.wait(200)
+    vise.events.emit("vicetube.pad", { btn = "down" })
+    T.wait(100)
+    vise.events.emit("vicetube.pad", { btn = "accept" })
+    T.wait(200)
+    T.logged("came from the controller")
+    -- Back: video page -> list -> (Home) -> app closed
+    local closed0 = T.log_count("app: closed")
+    for _ = 1, 3 do
+        if T.log_count("app: closed") > closed0 then break end
+        vise.events.emit("vicetube.pad", { btn = "back" })
+        T.wait(200)
+    end
+    T.truthy(T.log_count("app: closed") > closed0, "Back closes the app")
+    local w2 = T.events("vicetube.pad_watch")
+    T.truthy(w2[#w2].payload.on == false, "stops reading the controller")
+end)
