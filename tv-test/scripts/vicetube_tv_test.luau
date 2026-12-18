@@ -1,0 +1,352 @@
+-- ViceTube TV test (step 2 of the ViceTube plan).
+-- Finds TVs near you and tries to put a test picture on the TV's own screen.
+-- Everything it learns goes to vise.log, lines start with "[ViceTube]".
+--
+-- Keys (keyboard):
+--   NUMPAD1  scan: find TVs and screens near you
+--   NUMPAD2  test picture on YOUR screen (checks drawing works at all)
+--   NUMPAD3  try the next way of drawing on the TV (1 of N), press again for the next
+--   NUMPAD0  stop all tests and clean up
+--
+-- Safe to delete at any time. It changes nothing saved in your game.
+
+local N = vise.native
+local SPRITE_SIG = "u64,u64,f32,f32,f32,f32,f32,i32,i32,i32,i32,f32,f32,f32,f32->"
+-- A stock phone wallpaper: a picture the game can always draw (see VISE docs/ui/pictures.md).
+local STOCK_PIC = vise.mm3_64("phone_home_background_01")
+local SCAN_RADIUS = 25.0
+local MODELS_PER_TICK = 150
+
+-- VISE lets a script write 16 log lines per tick, so lines wait in a queue.
+local log_queue: { string } = {}
+local log_dropped = 0
+local function log(msg: string)
+    if #log_queue >= 3000 then
+        log_dropped += 1
+        return
+    end
+    log_queue[#log_queue + 1] = "[ViceTube] " .. msg
+end
+local function flush_log()
+    local n = math.min(#log_queue, 12)
+    if n == 0 then
+        if log_dropped > 0 then
+            vise.log(string.format("[ViceTube] (%d log lines skipped)", log_dropped))
+            log_dropped = 0
+        end
+        return
+    end
+    for i = 1, n do
+        vise.log(log_queue[i])
+    end
+    local rest = {}
+    for i = n + 1, #log_queue do
+        rest[#rest + 1] = log_queue[i]
+    end
+    log_queue = rest
+end
+
+local function say(msg: string)
+    vise.log("[ViceTube] " .. msg) -- important lines skip the queue
+    pcall(vise.subtitle.show, "ViceTube test: " .. msg, 6000)
+end
+
+local function call(name: string, sig: string, ...: any): (boolean, ...any)
+    return pcall(N.call, name, sig, ...)
+end
+
+local function hex(h: string): string
+    -- 16-byte handle to readable hex
+    local out = {}
+    for i = 1, #h do
+        out[#out + 1] = string.format("%02X", string.byte(h, i))
+    end
+    return table.concat(out)
+end
+
+------------------------------------------------------------------------
+-- Model list (VISE menu's prop catalog, 4774 models)
+------------------------------------------------------------------------
+local HASHES: string = require("vicetube_props_hash")
+local NAME_TEXT: string = require("vicetube_props_name")
+local NAMES: { string } = {}
+for line in string.gmatch(NAME_TEXT, "[^\n]+") do
+    NAMES[#NAMES + 1] = line
+end
+local MODEL_COUNT = math.floor(#HASHES / 16)
+
+local function model_hash(i: number): string
+    return "0x" .. string.sub(HASHES, (i - 1) * 16 + 1, i * 16)
+end
+
+------------------------------------------------------------------------
+-- State
+------------------------------------------------------------------------
+type Screen = {
+    model: string,
+    name: string,
+    rt_count: number,
+    pin: number?,
+    entity: string?,
+    x: number, y: number, z: number,
+    ids: { [string]: number }, -- way name -> render id
+}
+
+local scan = { active = false, next = 1, rt_models = {} :: { number }, px = 0, py = 0, pz = 0 }
+local screens: { Screen } = {}
+local pins: { number } = {}
+local allocated: { number } = {}
+local screen_test = false
+local tv_way = 0 -- 0 = off
+local ways: { { label: string, id: number, screen: Screen } } = {}
+local our_pic: string? = nil
+
+------------------------------------------------------------------------
+-- Scan
+------------------------------------------------------------------------
+local function start_scan()
+    local ok, ped = call("PLAYER::PLAYER_PED_ID", "->h")
+    if not ok or not N.handle_valid(ped) then
+        say("can't find the player")
+        return
+    end
+    local okc, x, y, z = call("ENTITY::GET_ENTITY_COORDS", "h,b->v3", ped, true)
+    if not okc then
+        say("can't read your position")
+        return
+    end
+    scan.active, scan.next, scan.rt_models = true, 1, {}
+    scan.px, scan.py, scan.pz = x, y, z
+    screens = {}
+    log(string.format("scan start at %.1f %.1f %.1f, %d models", x, y, z, MODEL_COUNT))
+    say("scanning...")
+end
+
+local function look_at_model(i: number)
+    local m = model_hash(i)
+    local ok, n = call("GRAPHICS::_GET_RENDERTARGET_NUM_OF_MODEL", "u64->u32", m)
+    if not ok or type(n) ~= "number" or n <= 0 or n > 8 then
+        return
+    end
+    scan.rt_models[#scan.rt_models + 1] = i
+    local hashes = {}
+    for s = 0, n - 1 do
+        local okh, rh = call("GRAPHICS::_GET_RENDERTARGET_HASH_OF_MODEL", "u64,i32->u32", m, s)
+        hashes[#hashes + 1] = okh and string.format("0x%08X", rh) or "?"
+    end
+    log(string.format("model with screen: %s %s slots=%d rt=%s", NAMES[i] or "?", m, n, table.concat(hashes, ",")))
+
+    -- Is one of these near the player? Try a map entity (part of the building) first.
+    local okp, pin = call("ENTITY::PIN_CLOSEST_MAP_ENTITY", "u64,v3,i32->i32", m, scan.px, scan.py, scan.pz, math.floor(SCAN_RADIUS))
+    if okp and type(pin) == "number" and pin >= 0 then
+        local okq, pinned = call("ENTITY::IS_MAP_ENTITY_PINNED", "i32->b", pin)
+        log(string.format("  pin=%d pinned=%s", pin, tostring(okq and pinned)))
+        if okq and pinned then
+            pins[#pins + 1] = pin
+            local sc: Screen = { model = m, name = NAMES[i] or "?", rt_count = n, pin = pin, entity = nil, x = 0, y = 0, z = 0, ids = {} }
+            local oke, ent = call("ENTITY::_GET_PHYSICAL_ENTITY_OF_PINNED_MAP_ENTITY", "i32->h", pin)
+            if oke and N.handle_valid(ent) then
+                sc.entity = ent
+                local okc, x, y, z = call("ENTITY::GET_ENTITY_COORDS", "h,b->v3", ent, false)
+                if okc then sc.x, sc.y, sc.z = x, y, z end
+            end
+            for s = 0, n - 1 do
+                local okr, rid = call("GRAPHICS::_GET_SCRIPT_RENDER_ID_OF_MAP_ENTITY", "i32,i32->i32", pin, s)
+                local okm, mh = call("ENTITY::_GET_RENDERTARGET_HASH_OF_MAP_ENTITY", "i32,i32->u32", pin, s)
+                log(string.format("  map slot %d: render_id=%s rt=%s", s,
+                    okr and tostring(rid) or "err", okm and string.format("0x%08X", mh) or "err"))
+                if okr and type(rid) == "number" and rid > 0 then
+                    sc.ids["map_slot" .. s] = rid
+                end
+                if sc.entity then
+                    local oki, eid = call("HUD::_GET_ENTITY_RENDER_TARGET_ID", "h,i32->i32", sc.entity, s)
+                    local okh, eh = call("ENTITY::_GET_RENDERTARGET_HASH_OF_ENTITY", "h,i32->u32", sc.entity, s)
+                    local okr2, ready = call("ENTITY::_ENTITY_IS_RENDER_TARGET_OF_TYPE_READY", "h,i32->b", sc.entity, s)
+                    log(string.format("  entity %s slot %d: render_id=%s rt=%s ready=%s", hex(sc.entity), s,
+                        oki and tostring(eid) or "err", okh and string.format("0x%08X", eh) or "err",
+                        okr2 and tostring(ready) or "err"))
+                    if oki and type(eid) == "number" and eid > 0 then
+                        sc.ids["entity_slot" .. s] = eid
+                    end
+                end
+            end
+            log(string.format("  FOUND %s at %.1f %.1f %.1f", sc.name, sc.x, sc.y, sc.z))
+            screens[#screens + 1] = sc
+        end
+    end
+end
+
+local function scan_tick()
+    local last = math.min(scan.next + MODELS_PER_TICK - 1, MODEL_COUNT)
+    for i = scan.next, last do
+        look_at_model(i)
+    end
+    scan.next = last + 1
+    if scan.next > MODEL_COUNT then
+        scan.active = false
+        -- Build the list of ways to try on the TV.
+        ways = {}
+        for _, sc in screens do
+            for label, id in sc.ids do
+                ways[#ways + 1] = { label = sc.name .. " " .. label, id = id, screen = sc }
+            end
+            if sc.entity then
+                ways[#ways + 1] = { label = sc.name .. " own render target", id = -1, screen = sc }
+            end
+        end
+        say(string.format("scan done: %d models have screens, %d near you, %d ways to try (NUMPAD3)",
+            #scan.rt_models, #screens, #ways))
+    end
+end
+
+------------------------------------------------------------------------
+-- Drawing
+------------------------------------------------------------------------
+local function make_our_picture()
+    if our_pic then return end
+    local W, H = 128, 128
+    local buf = buffer.create(W * H * 4)
+    -- colour bars with a white frame: easy to recognise on a TV
+    local bars = { 0xFF0000FF, 0xFF00FFFF, 0xFF00FF00, 0xFFFFFF00, 0xFFFF0000, 0xFFFF00FF, 0xFF0000FF, 0xFFFFFFFF }
+    for y = 0, H - 1 do
+        for x = 0, W - 1 do
+            local c = bars[math.floor(x / (W / 8)) + 1]
+            if x < 4 or y < 4 or x >= W - 4 or y >= H - 4 then c = 0xFFFFFFFF end
+            buffer.writeu32(buf, (y * W + x) * 4, c) -- little endian: R,G,B,A bytes
+        end
+    end
+    local key, why = vise.gameui.picture_rgba("vicetube_tv_test", W, H, buf)
+    if type(key) == "string" then
+        our_pic = key
+        log("our test picture key=" .. key)
+    else
+        log("picture_rgba failed: " .. tostring(why))
+    end
+end
+
+local function draw_full(pic: string, group: string)
+    call("GRAPHICS::_DRAW_SPRITE_WITH_UV", SPRITE_SIG, pic, group,
+        0.5, 0.5, 1.0, 1.0, 0.0, 255, 255, 255, 255, 0.0, 0.0, 1.0, 1.0)
+end
+
+local logged_draw = false
+local function screen_test_tick()
+    local ready = vise.gameui.texture_set(STOCK_PIC)
+    if ready then
+        call("GRAPHICS::_DRAW_SPRITE_WITH_UV", SPRITE_SIG, STOCK_PIC, STOCK_PIC,
+            0.30, 0.5, 0.12, 0.40, 0.0, 255, 255, 255, 255, 0.0, 0.0, 1.0, 1.0)
+    end
+    if our_pic then
+        local pic = our_pic :: string
+        -- left: picture key as both; right: texture name hash inside our dictionary
+        call("GRAPHICS::_DRAW_SPRITE_WITH_UV", SPRITE_SIG, pic, pic,
+            0.55, 0.5, 0.12, 0.2, 0.0, 255, 255, 255, 255, 0.0, 0.0, 1.0, 1.0)
+        local th = string.format("0x%016X", vise.joaat("vicetube_tv_test"))
+        call("GRAPHICS::_DRAW_SPRITE_WITH_UV", SPRITE_SIG, th, pic,
+            0.72, 0.5, 0.12, 0.2, 0.0, 255, 255, 255, 255, 0.0, 0.0, 1.0, 1.0)
+    end
+    if not logged_draw then
+        logged_draw = true
+        log("screen test: stock picture ready=" .. tostring(ready))
+    end
+end
+
+local default_rid = 0
+local own_rt: { [Screen]: number } = {}
+
+local function tv_tick()
+    local w = ways[tv_way]
+    if not w then return end
+    local rid = w.id
+    if rid == -1 then
+        -- Our own render target, put on the TV entity like the phone does it.
+        local sc = w.screen
+        rid = own_rt[sc] or 0
+        if rid == 0 then
+            local oka, id = call("GRAPHICS::_ALLOCATE_RENDER_TARGET", "i32,i32,i32,b->i32", 512, 512, 0x1C, false)
+            log("allocate render target: " .. (oka and tostring(id) or "err"))
+            if not oka or type(id) ~= "number" or id <= 0 then
+                tv_way = 0
+                return
+            end
+            allocated[#allocated + 1] = id
+            own_rt[sc] = id
+            rid = id
+            for s = 0, sc.rt_count - 1 do
+                local oku, r = call("GRAPHICS::_UPDATE_RENDER_TARGET_ON_ENTITY", "h,i32,i32->i32", sc.entity, s, id)
+                log(string.format("bind render target %d to slot %d: %s", id, s, oku and tostring(r) or "err"))
+            end
+        end
+    end
+    call("HUD::SET_TEXT_RENDER_ID", "i32->", rid)
+    local stock_ready = vise.gameui.texture_set(STOCK_PIC)
+    if our_pic then
+        draw_full(our_pic :: string, our_pic :: string)
+    elseif stock_ready then
+        draw_full(STOCK_PIC, STOCK_PIC)
+    end
+    call("HUD::SET_TEXT_RENDER_ID", "i32->", default_rid)
+end
+
+local function next_way()
+    if #ways == 0 then
+        say("scan first (NUMPAD1)")
+        return
+    end
+    tv_way += 1
+    if tv_way > #ways then
+        tv_way = 1
+    end
+    make_our_picture()
+    local w = ways[tv_way]
+    say(string.format("way %d of %d: %s (id %d). Look at the TV!", tv_way, #ways, w.label, w.id))
+end
+
+local function stop_all()
+    tv_way = 0
+    screen_test = false
+    for _, id in allocated do
+        call("GRAPHICS::_DEALLOCATE_RENDER_TARGET", "i32->", id)
+    end
+    allocated = {}
+    own_rt = {}
+    for _, p in pins do
+        call("ENTITY::_UNPIN_MAP_ENTITY", "i32->", p)
+    end
+    pins = {}
+    vise.gameui.texture_set_release(STOCK_PIC)
+    if our_pic then
+        vise.gameui.picture_release(our_pic :: string)
+        our_pic = nil
+    end
+    say("stopped and cleaned up")
+end
+
+------------------------------------------------------------------------
+-- Tick
+------------------------------------------------------------------------
+local started = false
+vise.on_tick(function()
+    flush_log()
+    if not N.available() then return end
+    if not started then
+        started = true
+        local ok, r = call("HUD::GET_DEFAULT_SCRIPT_RENDERTARGET_RENDER_ID", "->i32")
+        if ok and type(r) == "number" then default_rid = r end
+        log(string.format("loaded: %d models in list, default render id %d. NUMPAD1 scan, NUMPAD2 screen test, NUMPAD3 TV test, NUMPAD0 stop", MODEL_COUNT, default_rid))
+    end
+    local I = vise.input
+    if I.just_pressed("NUMPAD1") and not scan.active then start_scan() end
+    if I.just_pressed("NUMPAD2") then
+        screen_test = not screen_test
+        logged_draw = false
+        if screen_test then make_our_picture() end
+        say(screen_test and "screen test ON: you should see 1 to 3 pictures in the middle" or "screen test off")
+    end
+    if I.just_pressed("NUMPAD3") then next_way() end
+    if I.just_pressed("NUMPAD0") then stop_all() end
+
+    if scan.active then scan_tick() end
+    if screen_test then screen_test_tick() end
+    if tv_way > 0 then tv_tick() end
+end)
