@@ -10,3 +10,4 @@
 .env
 build/
 build-*/
+video-test/plugin/remote_page.inc

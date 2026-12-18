@@ -82,3 +82,18 @@ T.test("the controller (read by the plugin) moves the app and Back closes it", f
     local w2 = T.events("vicetube.pad_watch")
     T.truthy(w2[#w2].payload.on == false, "stops reading the controller")
 end)
+
+T.test("the queue page's commands reach the TV", function()
+    T.wait(300)
+    local h = T.events("vicetube.hello")
+    T.truthy(#h > 0 or T.log_count("loaded v0") > 0, "says hello to the plugin")
+    vise.events.emit("vicetube.remote", { cmd = "address", url = "http://192.168.1.5:8742" })
+    T.wait(100)
+    -- no TV here: it tells the plugin
+    T.clear_events()
+    vise.events.emit("vicetube.remote", { cmd = "play", item = { id = "aqz-KE-bpKQ", title = "Big Buck Bunny", channel = "Blender", dur = 635 } })
+    T.wait(300)
+    T.logged("remote: play from the queue page")
+    T.truthy(#T.events("vicetube.notv") > 0, "tells the plugin there is no TV")
+    T.equal(T.log_count("192.168.1.5"), 0)
+end)

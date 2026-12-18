@@ -1,4 +1,4 @@
--- ViceTube TV test v0.27 (step 2 of the ViceTube plan).
+-- ViceTube TV test v0.28 (step 2 of the ViceTube plan).
 -- Finds TVs near you and tries to put a test picture on the TV's own screen.
 -- Everything it learns goes to vise.log, lines start with "[ViceTube]".
 --
@@ -1031,7 +1031,8 @@ local function find_tv(): (string?, { string })
 end
 
 local function chan_on(src: any)
-    local ent, all = find_tv()
+    local ent, _all = find_tv()
+    local all: { string } = if ent then { ent :: string } else {} -- one TV: the one in your room
     if ent == nil then
         local before = #screens
         look() -- last try: the TV in front of you
@@ -1229,6 +1230,7 @@ local app = {
     last_act_at = 0.0,
     said = {} :: { [string]: boolean },
     padq = {} :: { string },
+    remote_url = "",
     pad_held = 0,
     pad_seen = false,
     focus_slot = nil :: number?,
@@ -1375,9 +1377,9 @@ local function cast(item: any)
     chan.user_paused = false
     if chan.on then
         video.state = "asked"
-        pcall(vise.events.emit, "vicetube.play", { url = url })
+        pcall(vise.events.emit, "vicetube.play", { url = url, title = item.title, channel = item.channel, dur = item.dur })
     else
-        chan_on({ url = url })
+        chan_on({ url = url, title = item.title, channel = item.channel, dur = item.dur })
     end
     if chan.on then
         app_status("Casting to your TV")
@@ -1386,6 +1388,7 @@ local function cast(item: any)
     else
         app.now = nil
         app_status("No TV in this room. Look at it once, then Cast.")
+        pcall(vise.events.emit, "vicetube.notv", nil)
     end
 end
 
@@ -1922,6 +1925,12 @@ local function glass_paint()
         D.round_rect((W - mw) / 2, H - 170, mw, 52, 26, SEL)
         D.text(app.status, W / 2, H - 158, { size = 24, color = WHITE, align = "center" })
     end
+    if app.remote_url ~= "" and not (app.now ~= nil and chan.on) and app.screen ~= "video" then
+        -- where the queue page is (your real phone or PC)
+        D.rect(0, H - 64, W, 64, { 15, 15, 15, 0.95 })
+        D.text("Queue from your phone: " .. string.gsub(app.remote_url, "^http://", ""), W / 2, H - 46,
+            { size = 20, color = { 170, 170, 170, 1 }, align = "center" })
+    end
 end
 
 local function glass_tick(dt: number)
@@ -2029,6 +2038,30 @@ pcall(vise.events.on, "vicetube.pad", function(p: any)
     end
 end)
 
+-- The queue page (your real phone or PC) and the browser extension
+pcall(vise.events.on, "vicetube.remote", function(p: any)
+    if type(p) ~= "table" then return end
+    if p.cmd == "play" and type(p.item) == "table" and type(p.item.id) == "string" then
+        log("remote: play from the queue page")
+        cast(p.item)
+    elseif p.cmd == "pause" then
+        if chan.on then set_paused(true) end
+    elseif p.cmd == "resume" then
+        if chan.on then set_paused(false) end
+    elseif p.cmd == "stop" then
+        app.now = nil
+        if chan.on then chan_off(false) end
+    elseif p.cmd == "address" and type(p.url) == "string" then
+        app.remote_url = p.url
+        if not app.said["remote_url"] then
+            app.said["remote_url"] = true
+            -- shown on screen only (not written to the log)
+            pcall(vise.subtitle.show, "ViceTube queue: open " .. p.url .. " on your phone or PC", 10000)
+        end
+    end
+end)
+pcall(vise.events.emit, "vicetube.hello", nil)
+
 pcall(vise.events.on, "vicetube.results", function(p: any)
     if type(p) ~= "table" then return end
     app.loading = false
@@ -2056,7 +2089,7 @@ vise.on_tick(function(dt: number)
         started = true
         local ok, r = call("HUD::GET_DEFAULT_SCRIPT_RENDERTARGET_RENDER_ID", "->i32")
         if ok and type(r) == "number" then default_rid = r end
-        log(string.format("loaded v0.27: %d models in list, default render id %d. NUMPAD1 look, NUMPAD5 near, NUMPAD4 old scan, NUMPAD2 screen test, NUMPAD3 ViceTube + YouTube test, NUMPAD9 ViceTube + clip, NUMPAD8 phone app, NUMPAD7 phone drawing way, NUMPAD6 single ways, NUMPAD0 stop", (if load_catalog() then MODEL_COUNT else 0), default_rid))
+        log(string.format("loaded v0.28: %d models in list, default render id %d. NUMPAD1 look, NUMPAD5 near, NUMPAD4 old scan, NUMPAD2 screen test, NUMPAD3 ViceTube + YouTube test, NUMPAD9 ViceTube + clip, NUMPAD8 phone app, NUMPAD7 phone drawing way, NUMPAD6 single ways, NUMPAD0 stop", (if load_catalog() then MODEL_COUNT else 0), default_rid))
     end
     local I = vise.input
     if I.just_pressed("NUMPAD1") then look() end

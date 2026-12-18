@@ -15,6 +15,8 @@
 //   vicetube.prepare  (cache allowed) copies Windows Segoe UI fonts into scripts/vicetube_cache
 //   vicetube.pad_watch payload: {"on":true}   read the controller for the phone app
 //                   (DualSense / DS4 over USB or Bluetooth, Xbox-style pads)
+//   vicetube.hello  (script loaded) -> vicetube.remote {"cmd":"address","url":".."}
+//   vicetube.notv   (script found no TV for a queued video)
 //   vicetube.space  payload: {"gain":1,"pan":0,"dull":0}   where the TV is from the camera:
 //                   gain 0..1, pan -1 (left) .. 1 (right), dull 0..1 (far / other room)
 // The sound is mixed to one speaker (the TV), panned, filtered like a TV
@@ -25,6 +27,8 @@
 //   vicetube.ready   payload: {"fonts":2}   fonts copied (after vicetube.prepare)
 //   vicetube.pad     payload: {"btn":"up"|"down"|"left"|"right"|"accept"|"back"|"alt"|"extra"}
 //                    or {"held":N} (bits: up,down,left,right,accept,back,alt,extra)  (while watching)
+//   vicetube.remote  payload: {"cmd":"play","item":{..}} | pause | resume | stop | {"cmd":"address","url":".."}
+//                    from the queue page (http://<this PC>:8742 on the home network, see remote_server.cpp)
 //   vicetube.video  payload: {"state":"loading"|"playing"|"ended"|"stopped"|"error", "w":..,"h":..,"why":".."}
 //
 // YouTube links are turned into a direct video link by yt-dlp.exe (with
@@ -60,11 +64,12 @@
 #include <vise.h>
 #include "vise/game_ui.hpp"
 #include "pad_input.hpp"
+#include "remote_server.hpp"
 
 namespace {
 
 constexpr const char* kName = "vicetube-video";
-constexpr const char* kVersion = "0.5.0";
+constexpr const char* kVersion = "0.6.0";
 constexpr const char* kAuthor = "ViceTube";
 constexpr const char* kPicture = "vicetube_frame";
 constexpr uint32_t kMaxW = 1024;
@@ -87,7 +92,7 @@ struct State {
     vise_handle_t tick{};
     vise_handle_t ev_play{};
     vise_handle_t ev_stop{};
-    vise_handle_t ev_more[7]{};
+    vise_handle_t ev_more[9]{};
     std::thread search;
     std::atomic<bool> search_cancel{false};
     std::wstring thumbs; // VODKA/scripts/vicetube_cache/
@@ -878,6 +883,8 @@ void start_video(const std::string& url, const std::string& file)
     g.worker = std::thread(worker_main, url, path);
 }
 
+void note_play(const std::string& j, const std::string& url); // the queue page
+
 void VISE_CALL on_play(void*, vise_str_view_t, vise_str_view_t payload)
 {
     std::string j(payload.data ? payload.data : "", payload.len);
@@ -885,6 +892,7 @@ void VISE_CALL on_play(void*, vise_str_view_t, vise_str_view_t payload)
     std::string file = json_str(j, "file");
     if (!url.empty()) {
         if (!youtube_url(url)) { queue_error("only YouTube links can be played"); return; }
+        note_play(j, url);
         start_video(url, "");
         return;
     }
@@ -905,18 +913,14 @@ bool video_id_ok(const std::string& id)
     return true;
 }
 
-void search_main(std::string q, bool thumbs)
+// Lists up to 15 YouTube results: JSON objects joined with commas (no brackets).
+std::string search_items(const std::string& q, const std::atomic<bool>& cancel, std::vector<std::string>& ids, int& code,
+                         std::string& out)
 {
-    HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    bool co = SUCCEEDED(hr);
-    CreateDirectoryW(g.data.c_str(), nullptr);
     join_deno();
     std::wstring args = L"--ignore-config --no-warnings --encoding utf-8 --flat-playlist --cache-dir \"" + g.data +
                         L"cache\" --print \"%(id)s\t%(duration)s\t%(channel)s\t%(title)s\" -- \"ytsearch15:" + widen(q) + L"\"";
-    std::string out;
-    int code = run_ytdlp(args, out, 60000, g.search_cancel);
-    if (g.search_cancel) { if (co) CoUninitialize(); return; }
-    std::vector<std::string> ids;
+    code = run_ytdlp(args, out, 60000, cancel);
     std::string items;
     for (auto& l : lines_of(out)) {
         std::vector<std::string> f;
@@ -937,6 +941,19 @@ void search_main(std::string q, bool thumbs)
                  "\",\"title\":\"" + json_escape(f[3]) + "\"}";
         ids.push_back(f[0]);
     }
+    return items;
+}
+
+void search_main(std::string q, bool thumbs)
+{
+    HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    bool co = SUCCEEDED(hr);
+    CreateDirectoryW(g.data.c_str(), nullptr);
+    std::vector<std::string> ids;
+    int code = 0;
+    std::string out;
+    std::string items = search_items(q, g.search_cancel, ids, code, out);
+    if (g.search_cancel) { if (co) CoUninitialize(); return; }
     std::string ev = "{\"q\":\"" + json_escape(q) + "\",\"items\":[" + items + "]";
     if (ids.empty()) ev += ",\"why\":\"" + json_escape(code == 0 ? "nothing found" : ytdlp_problem(out)) + "\"";
     ev += "}";
@@ -1092,6 +1109,186 @@ void VISE_CALL on_space(void*, vise_str_view_t, vise_str_view_t payload)
     g.sp_dull = (float)std::clamp(json_num(j, "dull", g.sp_dull), 0.0, 1.0);
 }
 
+
+// ---- the queue page (remote_server) ----
+struct QItem { std::string id, title, channel; int dur = 0; };
+std::mutex g_qmu;
+std::deque<QItem> g_queue;
+QItem g_now;
+std::string g_now_state = "none";   // none loading playing paused ended stopped error
+
+std::string id_from_url(const std::string& u)
+{
+    for (const char* k : {"v=", "youtu.be/", "shorts/", "embed/"}) {
+        auto p = u.find(k);
+        if (p != std::string::npos) {
+            std::string id = u.substr(p + std::strlen(k), 11);
+            if (video_id_ok(id)) return id;
+        }
+    }
+    return {};
+}
+
+QItem item_from(const std::string& j)
+{
+    QItem it;
+    it.id = json_str(j, "id");
+    it.title = json_str(j, "title");
+    it.channel = json_str(j, "channel");
+    it.dur = (int)json_num(j, "dur", 0);
+    if (it.title.size() > 200) it.title.resize(200);
+    if (it.channel.size() > 100) it.channel.resize(100);
+    return it;
+}
+
+std::string item_json(const QItem& it)
+{
+    return "{\"id\":\"" + it.id + "\",\"title\":\"" + json_escape(it.title) + "\",\"channel\":\"" + json_escape(it.channel) +
+           "\",\"dur\":" + std::to_string(it.dur) + "}";
+}
+
+// Sends a command to the Luau script (on the next tick).
+void to_script(const std::string& json)
+{
+    std::lock_guard<std::mutex> lk(g.msg_mu);
+    g.pending_events.push_back("X" + json);
+}
+
+// caller holds g_qmu
+void play_item_locked(const QItem& it)
+{
+    g_now = it;
+    g_now_state = "loading";
+    to_script("{\"cmd\":\"play\",\"item\":" + item_json(it) + "}");
+}
+
+// caller holds g_qmu: the video finished or failed, play the next one
+void advance_locked()
+{
+    if (g_queue.empty()) return;
+    QItem it = g_queue.front();
+    g_queue.pop_front();
+    play_item_locked(it);
+}
+
+bool idle_locked()
+{
+    return g_now.id.empty() || g_now_state == "none" || g_now_state == "ended" || g_now_state == "stopped" ||
+           g_now_state == "error" || g_now_state == "notv";
+}
+
+std::string remote_state()
+{
+    std::lock_guard<std::mutex> lk(g_qmu);
+    std::string q;
+    for (auto& it : g_queue) {
+        if (!q.empty()) q += ",";
+        q += item_json(it);
+    }
+    std::string now = g_now.id.empty() ? "null" : item_json(g_now);
+    return "{\"now\":" + now + ",\"state\":\"" + g_now_state + "\",\"queue\":[" + q + "]}";
+}
+
+std::string remote_search(const std::string& q)
+{
+    std::string clean;
+    for (char c : q)
+        if ((unsigned char)c >= 0x20 && c != '"' && c != '\\') clean += c;
+    if (clean.size() > 80) clean.resize(80);
+    if (clean.empty()) return "{\"items\":[]}";
+    HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    bool co = SUCCEEDED(hr);
+    std::atomic<bool> never{false};
+    std::vector<std::string> ids;
+    int code = 0;
+    std::string out;
+    std::string items = search_items(clean, never, ids, code, out);
+    if (co) CoUninitialize();
+    std::string r = "{\"items\":[" + items + "]";
+    if (ids.empty()) r += ",\"why\":\"" + json_escape(code == 0 ? "nothing found" : ytdlp_problem(out)) + "\"";
+    return r + "}";
+}
+
+std::string remote_command(const std::string& cmd, const std::string& body)
+{
+    std::lock_guard<std::mutex> lk(g_qmu);
+    auto msg = [](const char* m) { return std::string("{\"msg\":\"") + m + "\"}"; };
+    int i = (int)json_num(body, "i", -1);
+    if (cmd == "add" || cmd == "playnow") {
+        QItem it = item_from(body);
+        if (it.id.empty()) it.id = id_from_url(json_str(body, "url"));
+        if (!video_id_ok(it.id)) return msg("That isn't a YouTube video");
+        if (it.title.empty()) it.title = "YouTube video";
+        if (cmd == "playnow" || idle_locked()) {
+            play_item_locked(it);
+            return msg("Playing on your TV");
+        }
+        if (g_queue.size() >= 100) return msg("The queue is full");
+        g_queue.push_back(it);
+        return msg("Added to the queue");
+    }
+    if (cmd == "remove" && i >= 0 && i < (int)g_queue.size()) { g_queue.erase(g_queue.begin() + i); return "{}"; }
+    if (cmd == "up" && i > 0 && i < (int)g_queue.size()) { std::swap(g_queue[i], g_queue[i - 1]); return "{}"; }
+    if (cmd == "down" && i >= 0 && i + 1 < (int)g_queue.size()) { std::swap(g_queue[i], g_queue[i + 1]); return "{}"; }
+    if (cmd == "clear") { g_queue.clear(); return "{}"; }
+    if (cmd == "skip") {
+        if (g_queue.empty()) {
+            g_now = QItem{};
+            g_now_state = "none";
+            to_script("{\"cmd\":\"stop\"}");
+            return msg("Nothing left in the queue");
+        }
+        advance_locked();
+        return "{}";
+    }
+    if (cmd == "pause") { if (!g_now.id.empty()) g_now_state = "paused"; to_script("{\"cmd\":\"pause\"}"); return "{}"; }
+    if (cmd == "resume") { if (!g_now.id.empty()) g_now_state = "playing"; to_script("{\"cmd\":\"resume\"}"); return "{}"; }
+    if (cmd == "stop") {
+        g_now = QItem{};
+        g_now_state = "none";
+        to_script("{\"cmd\":\"stop\"}");
+        return "{}";
+    }
+    return msg("Unknown command");
+}
+
+// The script started a video (from the in-game app or the queue page).
+void note_play(const std::string& j, const std::string& url)
+{
+    std::lock_guard<std::mutex> lk(g_qmu);
+    std::string id = id_from_url(url);
+    if (id != g_now.id) {
+        g_now = item_from(j);
+        g_now.id = id;
+        if (g_now.title.empty()) g_now.title = "YouTube video";
+    }
+    g_now_state = "loading";
+}
+
+// A vicetube.video state went out to the script: keep the page's view and the queue moving.
+void note_video_state(const std::string& ev)
+{
+    std::string st = json_str(ev, "state");
+    if (st.empty()) return;
+    std::lock_guard<std::mutex> lk(g_qmu);
+    if (st == "stopped" && g_now_state == "loading") return; // a new video replaced the old one
+    if (st == "playing" && g_now_state == "paused") return;
+    g_now_state = st;
+    if (st == "ended" || st == "error") advance_locked();
+}
+
+void VISE_CALL on_notv(void*, vise_str_view_t, vise_str_view_t)
+{
+    std::lock_guard<std::mutex> lk(g_qmu);
+    g_now_state = "notv";
+}
+
+void VISE_CALL on_hello(void*, vise_str_view_t, vise_str_view_t)
+{
+    std::string a = vt::remote_address();
+    if (!a.empty()) to_script("{\"cmd\":\"address\",\"url\":\"" + a + "\"}");
+}
+
 // ---- controller for the phone app ----
 vt::PadReader g_pad;
 bool g_pad_watch = false;
@@ -1183,7 +1380,8 @@ void VISE_CALL on_tick(void*, double dt)
         if (!e.empty() && e[0] == 'R') { name = "vicetube.results"; body = e.substr(1); }
         else if (!e.empty() && e[0] == 'T') { name = "vicetube.thumb"; body = e.substr(1); }
         else if (!e.empty() && e[0] == 'P') { name = "vicetube.ready"; body = e.substr(1); }
-        else log(VISE_LOG_INFO, "vicetube-video: " + e);
+        else if (!e.empty() && e[0] == 'X') { name = "vicetube.remote"; body = e.substr(1); }
+        else { log(VISE_LOG_INFO, "vicetube-video: " + e); note_video_state(e); }
         if (g.host->emit_event)
             g.host->emit_event(g.host->ctx, view(name), vise_str_view_t{body.c_str(), body.size()}, 0);
     }
@@ -1202,6 +1400,7 @@ void VISE_CALL on_tick(void*, double dt)
             g.decoding = false;
             log(VISE_LOG_INFO, "vicetube-video: video ended");
             const char* e = "{\"state\":\"ended\"}";
+            note_video_state(e);
             if (g.host->emit_event) g.host->emit_event(g.host->ctx, view("vicetube.video"), view(e), 0);
             return;
         }
@@ -1240,6 +1439,7 @@ void VISE_CALL on_tick(void*, double dt)
         std::snprintf(b, sizeof b, "{\"state\":\"playing\",\"w\":%u,\"h\":%u,\"sound\":%s}", f.w, f.h,
                       g.has_audio && g.audio_ok ? "true" : "false");
         log(VISE_LOG_INFO, std::string("vicetube-video: ") + b);
+        note_video_state(b);
         if (g.host->emit_event) g.host->emit_event(g.host->ctx, view("vicetube.video"), view(b), 0);
     }
 }
@@ -1293,6 +1493,18 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
     host->subscribe_event(host->ctx, view("vicetube.search"), &on_search, nullptr, &g.ev_more[4]);
     host->subscribe_event(host->ctx, view("vicetube.prepare"), &on_prepare, nullptr, &g.ev_more[5]);
     host->subscribe_event(host->ctx, view("vicetube.pad_watch"), &on_pad_watch, nullptr, &g.ev_more[6]);
+    host->subscribe_event(host->ctx, view("vicetube.hello"), &on_hello, nullptr, &g.ev_more[7]);
+    host->subscribe_event(host->ctx, view("vicetube.notv"), &on_notv, nullptr, &g.ev_more[8]);
+    {
+        vt::RemoteHooks h;
+        h.search = remote_search;
+        h.command = remote_command;
+        h.state = remote_state;
+        int port = vt::remote_start(h);
+        if (port) log(VISE_LOG_INFO, "vicetube-video: queue page ready on port " + std::to_string(port));
+        else log(VISE_LOG_WARN, "vicetube-video: the queue page could not start");
+        on_hello(nullptr, view(""), view(""));
+    }
     log(VISE_LOG_INFO, "vicetube-video " + std::string(kVersion) + " loaded");
     return VISE_OK;
 }
@@ -1300,6 +1512,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
 VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host)
 {
     stop_video();
+    vt::remote_stop();
     g_pad.stop();
     g.search_cancel = true;
     if (g.search.joinable()) g.search.join();
