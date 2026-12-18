@@ -1,4 +1,4 @@
--- ViceTube TV test v0.4 (step 2 of the ViceTube plan).
+-- ViceTube TV test v0.5 (step 2 of the ViceTube plan).
 -- Finds TVs near you and tries to put a test picture on the TV's own screen.
 -- Everything it learns goes to vise.log, lines start with "[ViceTube]".
 --
@@ -112,21 +112,26 @@ local pending: { PendingPin } = {}
 local allocated: { number } = {}
 local screen_test = false
 local tv_way = 0 -- 0 = off
-local ways: { { label: string, id: number, screen: Screen, skip: boolean } } = {}
+local ways: { { label: string, id: number, screen: Screen, skip: boolean, mode: string } } = {}
 local skipped: { [string]: boolean } = {} -- entities whose default screen we turned off
 local our_pic: string? = nil
+
+local MODES = {
+    { mode = "cover", label = "black cover" },
+    { mode = "ours", label = "black cover + 4 test strips" },
+    { mode = "stop", label = "black cover + 4 test strips + stop game video" },
+}
 
 local function rebuild_ways()
     ways = {}
     for _, sc in screens do
-        for label, id in sc.ids do
-            ways[#ways + 1] = { label = sc.name .. " " .. label, id = id, screen = sc, skip = false }
-            if sc.entity then
-                ways[#ways + 1] = { label = sc.name .. " " .. label .. " + game picture off", id = id, screen = sc, skip = true }
-            end
-        end
         if sc.entity then
-            ways[#ways + 1] = { label = sc.name .. " own render target + game picture off", id = -1, screen = sc, skip = true }
+            for label, id in sc.ids do
+                for _, m in MODES do
+                    if #ways >= 30 then return end
+                    ways[#ways + 1] = { label = m.label .. " (" .. label .. ")", id = id, screen = sc, skip = true, mode = m.mode }
+                end
+            end
         end
     end
 end
@@ -439,11 +444,23 @@ local function draw_ours(cx: number, cy: number, w: number, h: number)
     local pic = our_pic :: string
     local ok, ready = pcall(vise.gameui.texture_set, pic)
     our_ready = ok and ready == true
-    call("GRAPHICS::_DRAW_SPRITE_WITH_UV", SPRITE_SIG, pic, pic,
-        cx - w / 4, cy, w / 2, h, 0.0, 255, 255, 255, 255, 0.0, 0.0, 1.0, 1.0)
     local th = string.format("0x%016X", vise.joaat("vicetube_tv_test"))
-    call("GRAPHICS::_DRAW_SPRITE_WITH_UV", SPRITE_SIG, th, pic,
-        cx + w / 4, cy, w / 2, h, 0.0, 255, 255, 255, 255, 0.0, 0.0, 1.0, 1.0)
+    local mm = vise.mm3_64("vicetube_tv_test")
+    local pairs_ = { { pic, pic }, { th, pic }, { pic, th }, { mm, pic } }
+    local sw = w / 4
+    for i, pr in pairs_ do
+        call("GRAPHICS::_DRAW_SPRITE_WITH_UV", SPRITE_SIG, pr[1], pr[2],
+            cx - w / 2 + sw * (i - 0.5), cy, sw * 0.9, h, 0.0, 255, 255, 255, 255, 0.0, 0.0, 1.0, 1.0)
+    end
+end
+
+-- The wallpaper tinted black, drawn a few times: covers the game's TV picture.
+local function draw_black(stock_ready: boolean)
+    if not stock_ready then return end
+    for _ = 1, 6 do
+        call("GRAPHICS::_DRAW_SPRITE_WITH_UV", SPRITE_SIG, STOCK_PIC, STOCK_PIC,
+            0.5, 0.5, 1.0, 1.0, 0.0, 0, 0, 0, 255, 0.0, 0.0, 1.0, 1.0)
+    end
 end
 
 local logged_draw = false
@@ -490,11 +507,11 @@ local function tv_tick()
     end
     call("GRAPHICS::SET_SCRIPT_GFX_DRAW_ORDER", "i32->", 7) -- draw late
     call("HUD::SET_TEXT_RENDER_ID", "i32->", rid)
-    local stock_ready = vise.gameui.texture_set(STOCK_PIC)
-    if stock_ready then
-        draw_full(STOCK_PIC, STOCK_PIC) -- phone wallpaper over the whole TV
+    local stock_ready = vise.gameui.texture_set(STOCK_PIC) == true
+    draw_black(stock_ready)
+    if w.mode ~= "cover" then
+        draw_ours(0.5, 0.5, 0.9, 0.5) -- 4 strips, each a different way to name our picture
     end
-    draw_ours(0.5, 0.5, 0.8, 0.5) -- colour bars in the middle
     call("HUD::SET_TEXT_RENDER_ID", "i32->", default_rid)
     call("GRAPHICS::SET_SCRIPT_GFX_DRAW_ORDER", "i32->", 4)
     if logged_way ~= tv_way then
@@ -530,6 +547,12 @@ local function next_way()
     local w = ways[tv_way]
     if w.skip and w.screen.entity then
         set_skip(w.screen.entity :: string, true)
+    end
+    if w.mode == "stop" and w.screen.entity then
+        for slot = 0, w.screen.rt_count - 1 do
+            local ok, r = call("GRAPHICS::_UPDATE_BINK_MOVIE_ON_ENTITY", "h,i32,i32->b", w.screen.entity, slot, -1)
+            log(string.format("stop game video slot %d: %s", slot, ok and tostring(r) or tostring(r)))
+        end
     end
     say(string.format("way %d of %d: %s (id %d). Look at the TV!", tv_way, #ways, w.label, w.id))
 end
@@ -571,7 +594,7 @@ vise.on_tick(function()
         started = true
         local ok, r = call("HUD::GET_DEFAULT_SCRIPT_RENDERTARGET_RENDER_ID", "->i32")
         if ok and type(r) == "number" then default_rid = r end
-        log(string.format("loaded v0.4: %d models in list, default render id %d. NUMPAD1 look, NUMPAD5 near, NUMPAD4 old scan, NUMPAD2 screen test, NUMPAD3 TV test, NUMPAD0 stop", (if load_catalog() then MODEL_COUNT else 0), default_rid))
+        log(string.format("loaded v0.5: %d models in list, default render id %d. NUMPAD1 look, NUMPAD5 near, NUMPAD4 old scan, NUMPAD2 screen test, NUMPAD3 TV test, NUMPAD0 stop", (if load_catalog() then MODEL_COUNT else 0), default_rid))
     end
     local I = vise.input
     if I.just_pressed("NUMPAD1") then look() end
