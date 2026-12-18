@@ -41,6 +41,9 @@ middle of the TV screen.
              It finds the TV by itself.
   NUMPAD 9   same, but plays the test clip
              (beeps once a second).
+  NUMPAD +/- TV brightness (while the channel is on).
+  The video pauses with the game's pause menu,
+  and the sound comes from where the TV is.
 
   YouTube needs the helper plugin:
   plugins\vicetube-video.asi, plus yt-dlp.exe

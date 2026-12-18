@@ -1,4 +1,4 @@
--- ViceTube TV test v0.13 (step 2 of the ViceTube plan).
+-- ViceTube TV test v0.14 (step 2 of the ViceTube plan).
 -- Finds TVs near you and tries to put a test picture on the TV's own screen.
 -- Everything it learns goes to vise.log, lines start with "[ViceTube]".
 --
@@ -819,6 +819,69 @@ local function resume_binks()
     paused_binks = {}
 end
 
+-- The room: pause with the game, sound from the TV, brightness
+local room = { frame = -1, same = 0, paused = false, next_space = 0.0, bright = 0.6 }
+
+local function room_send_look()
+    pcall(vise.events.emit, "vicetube.look", { bright = room.bright })
+end
+
+local function room_tick()
+    if not chan.on then
+        room.paused = false
+        return
+    end
+    -- the game's pause menu (and map) stops the frame counter, scripts keep running
+    local now = vise.perf.now_ms()
+    local okf, fc = call("MISC::GET_FRAME_COUNT", "->i32")
+    if okf and type(fc) == "number" then
+        if fc ~= room.frame then
+            room.frame, room.same = fc, 0
+            if room.paused then
+                room.paused = false
+                pcall(vise.events.emit, "vicetube.resume", nil)
+                log("channel: game running again, video goes on")
+            end
+        else
+            room.same += 1 -- the same frame for many script ticks in a row = paused
+        end
+        if not room.paused and room.same >= 8 then
+            room.paused = true
+            pcall(vise.events.emit, "vicetube.pause", nil)
+            log("channel: game paused, video paused")
+        end
+    end
+    if room.paused or now < room.next_space or chan.tv == nil then return end
+    room.next_space = now + 100
+    -- where the TV is from the camera
+    local okc, cx, cy, cz = call("CAMERA::GET_FINAL_RENDERED_CAM_COORD", "->v3")
+    local okr, _, _, heading = call("CAMERA::GET_FINAL_RENDERED_CAM_ROT", "i32->v3", 2)
+    local okt, tx, ty, tz = call("ENTITY::GET_ENTITY_COORDS", "h,b->v3", chan.tv, false)
+    if not (okc and okr and okt and type(cx) == "number" and type(tx) == "number" and type(heading) == "number") then return end
+    local dx, dy, dz = tx - cx, ty - cy, (tz + 0.4) - cz
+    local d = math.sqrt(dx * dx + dy * dy + dz * dz)
+    -- heading 0 faces +Y, pi/2 faces -X (radians)
+    local fx, fy = -math.sin(heading), math.cos(heading)
+    local rx, ry = math.cos(heading), math.sin(heading)
+    local flat = math.max(math.sqrt(dx * dx + dy * dy), 0.001)
+    local pan = (dx * rx + dy * ry) / flat
+    local front = (dx * fx + dy * fy) / flat
+    local gain = if d <= 2.5 then 1.0 else 2.5 / d
+    if d > 35 then gain = 0 end
+    local dull = math.clamp((d - 3) / 15, 0, 1)
+    if front < 0 then dull = math.min(1, dull + 0.2 * -front) end
+    -- in another room (or outside): much quieter and muffled
+    local okp, pin = false, nil
+    local okpp, ped = call("PLAYER::PLAYER_PED_ID", "->h")
+    if okpp and ped ~= nil then okp, pin = call("INTERIOR::GET_INTERIOR_FROM_ENTITY", "h->i32", ped) end
+    local oktv, tvin = call("INTERIOR::GET_INTERIOR_FROM_ENTITY", "h->i32", chan.tv)
+    if okp and oktv and type(pin) == "number" and type(tvin) == "number" and tvin ~= 0 and pin ~= tvin then
+        gain *= 0.2
+        dull = math.max(dull, 0.85)
+    end
+    pcall(vise.events.emit, "vicetube.space", { gain = gain, pan = pan, dull = dull })
+end
+
 local TEST_URL = "https://www.youtube.com/watch?v=aqz-KE-bpKQ" -- Big Buck Bunny (Blender, free film)
 
 local function chan_on(src: any)
@@ -851,7 +914,8 @@ local function chan_on(src: any)
     log("channel: asked the video plugin to play: " .. (oke and "ok" or tostring(err)))
     chan.free_at = 0
     chan.logged = false
-    say("ViceTube channel ON. NUMPAD3 again = normal TV")
+    room_send_look()
+    say("ViceTube channel ON. NUMPAD3 again = normal TV. NUMPAD + / - = brightness")
 end
 
 local function chan_off(free: boolean)
@@ -935,7 +999,7 @@ vise.on_tick(function(dt: number)
         started = true
         local ok, r = call("HUD::GET_DEFAULT_SCRIPT_RENDERTARGET_RENDER_ID", "->i32")
         if ok and type(r) == "number" then default_rid = r end
-        log(string.format("loaded v0.13: %d models in list, default render id %d. NUMPAD1 look, NUMPAD5 near, NUMPAD4 old scan, NUMPAD2 screen test, NUMPAD3 ViceTube + YouTube test, NUMPAD9 ViceTube + clip, NUMPAD7 auto TV test, NUMPAD6 single ways, NUMPAD0 stop", (if load_catalog() then MODEL_COUNT else 0), default_rid))
+        log(string.format("loaded v0.14: %d models in list, default render id %d. NUMPAD1 look, NUMPAD5 near, NUMPAD4 old scan, NUMPAD2 screen test, NUMPAD3 ViceTube + YouTube test, NUMPAD9 ViceTube + clip, NUMPAD7 auto TV test, NUMPAD6 single ways, NUMPAD0 stop", (if load_catalog() then MODEL_COUNT else 0), default_rid))
     end
     local I = vise.input
     if I.just_pressed("NUMPAD1") then look() end
@@ -958,4 +1022,12 @@ vise.on_tick(function(dt: number)
     if tv_way > 0 then tv_tick() end
     if show.on then show_tick() end
     chan_tick()
+    room_tick()
+    if chan.on and (I.just_pressed("ADD") or I.just_pressed("SUBTRACT")) then
+        local step = if I.just_pressed("ADD") then 0.05 else -0.05
+        room.bright = math.clamp(math.floor((room.bright + step) * 100 + 0.5) / 100, 0.1, 1.5)
+        room_send_look()
+        say(string.format("TV brightness %d%%", math.floor(room.bright * 100 + 0.5)))
+        log(string.format("channel: brightness %.2f", room.bright))
+    end
 end)

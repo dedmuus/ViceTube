@@ -9,6 +9,12 @@
 //   vicetube.play   payload: {"url":"https://www.youtube.com/watch?v=..."}
 //                        or  {"file":"clip.mp4"}  (a file in plugins\vicetube\)
 //   vicetube.stop
+//   vicetube.pause / vicetube.resume   (the game's pause menu is open / closed)
+//   vicetube.look   payload: {"bright":0.6}   picture brightness (0.1 .. 1.5)
+//   vicetube.space  payload: {"gain":1,"pan":0,"dull":0}   where the TV is from the camera:
+//                   gain 0..1, pan -1 (left) .. 1 (right), dull 0..1 (far / other room)
+// The sound is mixed to one speaker (the TV), panned, filtered like a TV
+// speaker in a room, and gets duller with distance.
 // Events it sends:
 //   vicetube.video  payload: {"state":"loading"|"playing"|"ended"|"stopped"|"error", "w":..,"h":..,"why":".."}
 //
@@ -31,6 +37,7 @@
 #include <shlobj.h>
 
 #include <algorithm>
+#include <cmath>
 #include <atomic>
 #include <cstdio>
 #include <cstring>
@@ -46,7 +53,7 @@
 namespace {
 
 constexpr const char* kName = "vicetube-video";
-constexpr const char* kVersion = "0.2.0";
+constexpr const char* kVersion = "0.3.0";
 constexpr const char* kAuthor = "ViceTube";
 constexpr const char* kPicture = "vicetube_frame";
 constexpr uint32_t kMaxW = 1024;
@@ -69,6 +76,7 @@ struct State {
     vise_handle_t tick{};
     vise_handle_t ev_play{};
     vise_handle_t ev_stop{};
+    vise_handle_t ev_more[4]{};
     vise_gameui_api_v1 ui{};
     bool ui_ok = false;
 
@@ -104,6 +112,11 @@ struct State {
 
     double since_upload = 1.0;
     bool sent_playing = false;
+
+    std::atomic<bool> paused{false};
+    LARGE_INTEGER pause_t0{};
+    std::atomic<float> bright{0.6f};
+    std::atomic<float> sp_gain{1.0f}, sp_pan{0.0f}, sp_dull{0.0f};
 
     std::mutex msg_mu;
     std::vector<std::string> pending_events; // sent on the next tick
@@ -176,6 +189,19 @@ std::string json_str(const std::string& j, const char* key)
         } else out += c;
     }
     return {};
+}
+
+double json_num(const std::string& j, const char* key, double fallback)
+{
+    std::string k = std::string("\"") + key + "\"";
+    auto p = j.find(k);
+    if (p == std::string::npos) return fallback;
+    p = j.find(':', p + k.size());
+    if (p == std::string::npos) return fallback;
+    char* end = nullptr;
+    double v = std::strtod(j.c_str() + p + 1, &end);
+    if (end == j.c_str() + p + 1 || !std::isfinite(v)) return fallback;
+    return v;
 }
 
 bool safe_file_name(const std::string& f)
@@ -387,7 +413,7 @@ void audio_loop(WAVEFORMATEX* wfx)
     if (SUCCEEDED(hr))
         hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED,
                                 AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
-                                2000000 /* 200 ms */, 0, wfx, nullptr);
+                                1000000 /* 100 ms */, 0, wfx, nullptr);
     if (SUCCEEDED(hr)) hr = client->GetBufferSize(&frames);
     if (SUCCEEDED(hr)) hr = client->GetService(__uuidof(IAudioRenderClient), (void**)&render);
     if (SUCCEEDED(hr) && SUCCEEDED(client->GetService(__uuidof(ISimpleAudioVolume), (void**)&vol)))
@@ -406,7 +432,25 @@ void audio_loop(WAVEFORMATEX* wfx)
             if (have >= (size_t)rate * ch / 20 || g.eof) break;
             Sleep(5);
         }
+        // the TV speaker: mono, low cut, high cut (duller when far), two short room echoes
+        const float two_pi = 6.2831853f;
+        const float a_hp = 1.0f - std::exp(-two_pi * 120.0f / rate);
+        float lp_hp = 0, lp_y = 0, gl = 0, gr = 0, dull_cur = g.sp_dull;
+        const size_t e1 = rate * 17 / 1000, e2 = rate * 31 / 1000;
+        std::vector<float> echo(rate / 10 + 1, 0.0f);
+        size_t ep = 0;
+        bool was_paused = false;
         while (!g.stop) {
+            if (g.paused) {
+                if (started && !was_paused) client->Stop();
+                was_paused = true;
+                Sleep(10);
+                continue;
+            }
+            if (was_paused) {
+                was_paused = false;
+                if (started) client->Start();
+            }
             UINT32 pad = 0;
             if (FAILED(client->GetCurrentPadding(&pad))) break;
             UINT32 space = frames - pad;
@@ -418,7 +462,38 @@ void audio_loop(WAVEFORMATEX* wfx)
                     BYTE* dst = nullptr;
                     if (SUCCEEDED(render->GetBuffer(n, &dst))) {
                         float* f = (float*)dst;
-                        for (UINT32 i = 0; i < n * ch; ++i) { f[i] = g.aq.front(); g.aq.pop_front(); }
+                        // targets
+                        float gain = std::clamp((float)g.sp_gain, 0.0f, 1.0f);
+                        float pan = std::clamp((float)g.sp_pan, -1.0f, 1.0f);
+                        float ang = (pan + 1.0f) * 0.25f * 3.14159265f; // equal power
+                        float tl = gain * std::cos(ang) * 1.41f, tr = gain * std::sin(ang) * 1.41f;
+                        float tdull = std::clamp((float)g.sp_dull, 0.0f, 1.0f);
+                        for (UINT32 i = 0; i < n; ++i) {
+                            float m = 0;
+                            for (UINT32 c = 0; c < ch; ++c) { m += g.aq.front(); g.aq.pop_front(); }
+                            m /= (float)ch;
+                            // smooth changes (~30 ms)
+                            gl += (tl - gl) * 0.0007f;
+                            gr += (tr - gr) * 0.0007f;
+                            dull_cur += (tdull - dull_cur) * 0.0007f;
+                            float fc = 9000.0f * std::pow(1300.0f / 9000.0f, dull_cur);
+                            float a_lp = 1.0f - std::exp(-two_pi * fc / rate);
+                            lp_hp += a_hp * (m - lp_hp);
+                            float x = m - lp_hp;           // low cut
+                            lp_y += a_lp * (x - lp_y);      // high cut
+                            float y = lp_y;
+                            float out = y + 0.16f * echo[(ep + echo.size() - e1) % echo.size()] +
+                                        0.10f * echo[(ep + echo.size() - e2) % echo.size()];
+                            echo[ep] = y;
+                            ep = (ep + 1) % echo.size();
+                            float* fr = f + (size_t)i * ch;
+                            if (ch == 1) fr[0] = out * gain;
+                            else {
+                                fr[0] = out * gl;
+                                fr[1] = out * gr;
+                                for (UINT32 c = 2; c < ch; ++c) fr[c] = 0;
+                            }
+                        }
                         render->ReleaseBuffer(n, 0);
                         written += n;
                     } else n = 0;
@@ -610,13 +685,18 @@ size_t decode(IMFSourceReader* reader, DWORD vidx, DWORD aidx)
                         f.h = h;
                         f.ts = ts;
                         f.rgba.resize((size_t)w * h * 4);
+                        uint8_t lut[256];
+                        {
+                            float b = g.bright;
+                            for (int i = 0; i < 256; ++i) lut[i] = (uint8_t)std::min(255.0f, i * b + 0.5f);
+                        }
                         for (UINT32 y = 0; y < h; ++y) {
                             const BYTE* row = s > 0 ? p + (size_t)y * abs_s : p + (size_t)(h - 1 - y) * abs_s;
                             uint8_t* o = f.rgba.data() + (size_t)y * w * 4;
                             for (UINT32 x = 0; x < w; ++x) {
-                                o[x * 4 + 0] = row[x * 4 + 2]; // B G R X -> R G B A
-                                o[x * 4 + 1] = row[x * 4 + 1];
-                                o[x * 4 + 2] = row[x * 4 + 0];
+                                o[x * 4 + 0] = lut[row[x * 4 + 2]]; // B G R X -> R G B A
+                                o[x * 4 + 1] = lut[row[x * 4 + 1]];
+                                o[x * 4 + 2] = lut[row[x * 4 + 0]];
                                 o[x * 4 + 3] = 255;
                             }
                         }
@@ -754,6 +834,7 @@ void stop_video()
     g.wall_started = false;
     g.wall_first = -1;
     g.sent_playing = false;
+    g.paused = false;
     { std::lock_guard<std::mutex> lk(g.vmu); g.vq.clear(); }
     { std::lock_guard<std::mutex> lk(g.amu); g.aq.clear(); }
 }
@@ -829,8 +910,41 @@ LONGLONG play_clock()
         g.wall_started = true;
     }
     LARGE_INTEGER now;
-    QueryPerformanceCounter(&now);
+    if (g.paused) now = g.pause_t0; // frozen while paused
+    else QueryPerformanceCounter(&now);
     return g.wall_first + (now.QuadPart - g.wall0.QuadPart) * 10000000LL / g.qpf.QuadPart;
+}
+
+void set_paused(bool p)
+{
+    if (p == g.paused) return;
+    if (p) {
+        QueryPerformanceCounter(&g.pause_t0);
+        g.paused = true;
+    } else {
+        LARGE_INTEGER now;
+        QueryPerformanceCounter(&now);
+        { std::lock_guard<std::mutex> lk(g.vmu); g.wall0.QuadPart += now.QuadPart - g.pause_t0.QuadPart; }
+        g.paused = false;
+    }
+    log(VISE_LOG_INFO, p ? "vicetube-video: paused" : "vicetube-video: resumed");
+}
+
+void VISE_CALL on_pause(void*, vise_str_view_t, vise_str_view_t) { set_paused(true); }
+void VISE_CALL on_resume(void*, vise_str_view_t, vise_str_view_t) { set_paused(false); }
+
+void VISE_CALL on_look(void*, vise_str_view_t, vise_str_view_t payload)
+{
+    std::string j(payload.data ? payload.data : "", payload.len);
+    g.bright = (float)std::clamp(json_num(j, "bright", g.bright), 0.1, 1.5);
+}
+
+void VISE_CALL on_space(void*, vise_str_view_t, vise_str_view_t payload)
+{
+    std::string j(payload.data ? payload.data : "", payload.len);
+    g.sp_gain = (float)std::clamp(json_num(j, "gain", g.sp_gain), 0.0, 1.0);
+    g.sp_pan = (float)std::clamp(json_num(j, "pan", g.sp_pan), -1.0, 1.0);
+    g.sp_dull = (float)std::clamp(json_num(j, "dull", g.sp_dull), 0.0, 1.0);
 }
 
 void VISE_CALL on_tick(void*, double dt)
@@ -867,7 +981,7 @@ void VISE_CALL on_tick(void*, double dt)
     }
 
     g.since_upload += dt;
-    if (g.since_upload < 1.0 / 30.0) return;
+    if (g.paused || g.since_upload < 1.0 / 30.0) return;
     LONGLONG now = play_clock();
     if (now < 0) return;
 
@@ -943,6 +1057,10 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
     if (st != VISE_OK) return st;
     host->subscribe_event(host->ctx, view("vicetube.play"), &on_play, nullptr, &g.ev_play);
     host->subscribe_event(host->ctx, view("vicetube.stop"), &on_stop, nullptr, &g.ev_stop);
+    host->subscribe_event(host->ctx, view("vicetube.pause"), &on_pause, nullptr, &g.ev_more[0]);
+    host->subscribe_event(host->ctx, view("vicetube.resume"), &on_resume, nullptr, &g.ev_more[1]);
+    host->subscribe_event(host->ctx, view("vicetube.look"), &on_look, nullptr, &g.ev_more[2]);
+    host->subscribe_event(host->ctx, view("vicetube.space"), &on_space, nullptr, &g.ev_more[3]);
     log(VISE_LOG_INFO, "vicetube-video " + std::string(kVersion) + " loaded");
     return VISE_OK;
 }
@@ -954,6 +1072,7 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host)
     if (host && host->unsubscribe_event) {
         host->unsubscribe_event(host->ctx, g.ev_play);
         host->unsubscribe_event(host->ctx, g.ev_stop);
+        for (auto& h : g.ev_more) host->unsubscribe_event(host->ctx, h);
     }
     g.host = nullptr;
 }

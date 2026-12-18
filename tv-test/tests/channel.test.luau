@@ -16,9 +16,14 @@ T.test("ViceTube channel binds our screen, draws at order 4 and gives the TV bac
     T.press("NUMPAD4")
     T.wait(4000)
     T.unfake("GRAPHICS::_GET_RENDERTARGET_NUM_OF_MODEL")
+    local counts = {}
+    for i = 1, 20 do counts[i] = i end
+    T.fake_seq("MISC::GET_FRAME_COUNT", "i32", counts)
     T.press("NUMPAD3")
     T.wait(1000)
     T.logged("ViceTube channel ON")
+    T.truthy(#T.events("vicetube.look") > 0, "sends the brightness")
+    T.truthy(#T.events("vicetube.space") > 0, "sends where the TV is")
     local ids = T.calls("HUD::SET_TEXT_RENDER_ID", "i32")
     T.equal(ids[#ids - 1][1], 77)
     local orders = T.calls("GRAPHICS::SET_SCRIPT_GFX_DRAW_ORDER", "i32")
@@ -32,6 +37,11 @@ T.test("ViceTube channel binds our screen, draws at order 4 and gives the TV bac
     T.truthy(#sprites > 0)
     local want = tonumber(vise.mm3_64("vicetube_frame")) :: number
     T.truthy(math.abs(tonumber(sprites[#sprites][1]) :: number - want) < 1e6, "draws the video frame")
+    T.wait(2500)
+    T.truthy(#T.events("vicetube.pause") > 0, "frame count stopped = paused")
+    T.fake_seq("MISC::GET_FRAME_COUNT", "i32", { 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110 })
+    T.wait(400)
+    T.truthy(#T.events("vicetube.resume") > 0, "frame count moves again = resumed")
     T.press("NUMPAD3")
     T.wait(100)
     T.logged("normal TV")
