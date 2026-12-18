@@ -1,4 +1,4 @@
--- ViceTube TV test v0.22 (step 2 of the ViceTube plan).
+-- ViceTube TV test v0.23 (step 2 of the ViceTube plan).
 -- Finds TVs near you and tries to put a test picture on the TV's own screen.
 -- Everything it learns goes to vise.log, lines start with "[ViceTube]".
 --
@@ -136,7 +136,7 @@ local FRAME_NAME = "vicetube_frame"
 local FRAME_KEY = vise.mm3_64(FRAME_NAME)
 local video = { state = "none", why = "" }
 local card_row = 0
-local chan = { on = false, rt = 0, card = nil :: string?, tv = nil :: string?, free_at = 0.0, logged = false, user_paused = false }
+local chan = { on = false, rt = 0, card = nil :: string?, tv = nil :: string?, tvs = {} :: { string }, next_pick = 0.0, free_at = 0.0, logged = false, user_paused = false }
 
 local MODES = {
     { mode = "ours", label = "our picture" },
@@ -299,7 +299,7 @@ local LOOK_DISTANCE = 15.0
 -- TV models seen so far (Y apartments, found with the look test). Each TV the
 -- look finds is added, so it is found by itself next time.
 local KNOWN_TVS: { string } = { "0x2EDB4C399C8BFAD6", "0xD7D2BDD6378113FE" }
-local TV_FIND_RADIUS = 12.0
+local TV_FIND_RADIUS = 20.0
 
 local function remember_tv_model(m: string)
     if string.sub(m, 1, 2) ~= "0x" then return end
@@ -869,6 +869,29 @@ local function room_tick()
     end
     if room.paused or now < room.next_space or chan.tv == nil then return end
     room.next_space = now + 100
+    if #chan.tvs > 1 and now >= chan.next_pick then
+        -- the sound comes from the TV in your room (else the nearest)
+        chan.next_pick = now + 1000
+        local okp, ped = call("PLAYER::PLAYER_PED_ID", "->h")
+        local okx, px, py, pz = call("ENTITY::GET_ENTITY_COORDS", "h,b->v3", ped, true)
+        local okk, my_key = call("INTERIOR::GET_ROOM_KEY_FROM_ENTITY", "h->u32", ped)
+        if okp and okx then
+            local best, best_score = chan.tv, math.huge
+            for _, tv in ipairs(chan.tvs) do
+                local okc, x, y, z = call("ENTITY::GET_ENTITY_COORDS", "h,b->v3", tv, false)
+                local okk2, key = call("INTERIOR::GET_ROOM_KEY_FROM_ENTITY", "h->u32", tv)
+                if okc then
+                    local d = math.sqrt((x - px) ^ 2 + (y - py) ^ 2 + (z - pz) ^ 2)
+                    local score = d + (if okk and okk2 and my_key ~= 0 and key == my_key then 0 else 100)
+                    if score < best_score then best, best_score = tv, score end
+                end
+            end
+            if best ~= chan.tv then
+                chan.tv = best
+                log("channel: sound now from TV " .. hex(best :: string))
+            end
+        end
+    end
     -- where the TV is from the camera
     local okc, cx, cy, cz = call("CAMERA::GET_FINAL_RENDERED_CAM_COORD", "->v3")
     local okr, _, _, heading = call("CAMERA::GET_FINAL_RENDERED_CAM_ROT", "i32->v3", 2)
@@ -905,11 +928,12 @@ local glass_clash: ((id: number) -> ())? = nil
 
 -- Finds the TV without having to face it: the nearest screen of a known TV
 -- model in the same room (interior) as you, within 12 m.
-local function find_tv(): string?
+local function find_tv(): (string?, { string })
+    local all: { string } = {}
     local okp, ped = call("PLAYER::PLAYER_PED_ID", "->h")
-    if not okp then return nil end
+    if not okp then return nil, all end
     local okx, px, py, pz = call("ENTITY::GET_ENTITY_COORDS", "h,b->v3", ped, true)
-    if not okx then return nil end
+    if not okx then return nil, all end
     scan.px, scan.py, scan.pz = px, py, pz
     local oki, my_room = call("INTERIOR::GET_INTERIOR_FROM_ENTITY", "h->i32", ped)
     for _, m in ipairs(KNOWN_TVS) do
@@ -932,6 +956,7 @@ local function find_tv(): string?
                 local okk2, key = call("INTERIOR::GET_ROOM_KEY_FROM_ENTITY", "h->u32", e)
                 local same_room = okk and okk2 and my_key ~= 0 and key == my_key
                 local score = d + (if same_room then 0 else 100)
+                if d < TV_FIND_RADIUS and same_place and not table.find(all, e) then table.insert(all, e) end
                 if d < TV_FIND_RADIUS and same_place and score < best_score then
                     best, best_score, best_d, best_same = e, score, d, same_room == true
                 end
@@ -939,17 +964,19 @@ local function find_tv(): string?
         end
     end
     if best ~= nil then
-        log(string.format("channel: found the TV by itself, %.1f m away%s", best_d, if best_same then ", same room" else ""))
+        log(string.format("channel: found the TV by itself, %.1f m away%s; %d TV(s) in this home", best_d,
+            if best_same then ", same room" else "", #all))
     end
-    return best
+    return best, all
 end
 
 local function chan_on(src: any)
-    local ent = find_tv()
+    local ent, all = find_tv()
     if ent == nil then
         local before = #screens
         look() -- last try: the TV in front of you
         if #screens > before then ent = screens[#screens].entity end
+        all = if ent then { ent :: string } else {}
     end
     if ent == nil then
         say("can't find a TV in this room. Look at the TV once and try again (I'll remember it)")
@@ -966,8 +993,12 @@ local function chan_on(src: any)
         chan.rt = id
         if glass_clash ~= nil then glass_clash(id) end
     end
-    local oku, r = call("GRAPHICS::_UPDATE_RENDER_TARGET_ON_ENTITY", "h,i32,i32->i32", ent, 0, chan.rt)
-    log("channel: bind to TV: " .. (oku and tostring(r) or "err"))
+    -- every TV in the home shows the same picture (one screen of ours, bound to each)
+    for _, tv in ipairs(all) do
+        local oku, r = call("GRAPHICS::_UPDATE_RENDER_TARGET_ON_ENTITY", "h,i32,i32->i32", tv, 0, chan.rt)
+        log("channel: bind to TV " .. hex(tv) .. ": " .. (oku and tostring(r) or "err"))
+    end
+    chan.tvs = all
     chan.tv = ent
     chan.on = true
     pause_binks()
@@ -981,15 +1012,18 @@ local function chan_on(src: any)
 end
 
 local function chan_off(free: boolean)
-    if chan.tv then
+    local tvs = chan.tvs
+    if #tvs == 0 and chan.tv then tvs = { chan.tv :: string } end
+    for _, tv in ipairs(tvs) do
         -- the phone's own code gives its screen back by writing -1
-        local oku, r = call("GRAPHICS::_UPDATE_RENDER_TARGET_ON_ENTITY", "h,i32,i32->i32", chan.tv, 0, -1)
+        local oku, r = call("GRAPHICS::_UPDATE_RENDER_TARGET_ON_ENTITY", "h,i32,i32->i32", tv, 0, -1)
         log("channel: unbind from TV: " .. (oku and tostring(r) or "err"))
-        local okr, err = call("GRAPHICS::_REMOVE_PER_ENTITY_RENDER_TARGET", "h->", chan.tv)
+        local okr, err = call("GRAPHICS::_REMOVE_PER_ENTITY_RENDER_TARGET", "h->", tv)
         log("channel: give the TV its own screen back: " .. (okr and "ok" or tostring(err)))
     end
     chan.on = false
     chan.tv = nil
+    chan.tvs = {}
     resume_binks()
     pcall(vise.events.emit, "vicetube.stop", nil)
     video.state = "none"
@@ -1911,7 +1945,7 @@ vise.on_tick(function(dt: number)
         started = true
         local ok, r = call("HUD::GET_DEFAULT_SCRIPT_RENDERTARGET_RENDER_ID", "->i32")
         if ok and type(r) == "number" then default_rid = r end
-        log(string.format("loaded v0.22: %d models in list, default render id %d. NUMPAD1 look, NUMPAD5 near, NUMPAD4 old scan, NUMPAD2 screen test, NUMPAD3 ViceTube + YouTube test, NUMPAD9 ViceTube + clip, NUMPAD8 phone app, NUMPAD7 phone drawing way, NUMPAD6 single ways, NUMPAD0 stop", (if load_catalog() then MODEL_COUNT else 0), default_rid))
+        log(string.format("loaded v0.23: %d models in list, default render id %d. NUMPAD1 look, NUMPAD5 near, NUMPAD4 old scan, NUMPAD2 screen test, NUMPAD3 ViceTube + YouTube test, NUMPAD9 ViceTube + clip, NUMPAD8 phone app, NUMPAD7 phone drawing way, NUMPAD6 single ways, NUMPAD0 stop", (if load_catalog() then MODEL_COUNT else 0), default_rid))
     end
     local I = vise.input
     if I.just_pressed("NUMPAD1") then look() end
