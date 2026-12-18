@@ -95,6 +95,9 @@ type Screen = {
 local scan = { active = false, next = 1, rt_models = {} :: { number }, px = 0, py = 0, pz = 0 }
 local screens: { Screen } = {}
 local pins: { number } = {}
+-- Map pins finish a few ticks after they are asked for.
+type PendingPin = { pin: number, model: string, name: string, rt_count: number, until_ms: number }
+local pending: { PendingPin } = {}
 local allocated: { number } = {}
 local screen_test = false
 local tv_way = 0 -- 0 = off
@@ -118,9 +121,46 @@ local function start_scan()
     scan.active, scan.next, scan.rt_models = true, 1, {}
     scan.px, scan.py, scan.pz = x, y, z
     screens = {}
+    pending = {}
+    local oki, interior = call("INTERIOR::GET_INTERIOR_FROM_ENTITY", "h->i32", ped)
+    log("interior id: " .. (oki and tostring(interior) or "err"))
     log(string.format("scan start at %.1f %.1f %.1f, %d models", x, y, z, MODEL_COUNT))
     say("scanning...")
 end
+
+-- Fills in a screen's render ids and position from its entity and/or map pin.
+local function describe_screen(sc: Screen)
+    if sc.entity then
+        local okc, x, y, z = call("ENTITY::GET_ENTITY_COORDS", "h,b->v3", sc.entity, false)
+        if okc then sc.x, sc.y, sc.z = x, y, z end
+    end
+    for s = 0, sc.rt_count - 1 do
+        if sc.pin then
+            local okr, rid = call("GRAPHICS::_GET_SCRIPT_RENDER_ID_OF_MAP_ENTITY", "i32,i32->i32", sc.pin, s)
+            local okm, mh = call("ENTITY::_GET_RENDERTARGET_HASH_OF_MAP_ENTITY", "i32,i32->u32", sc.pin, s)
+            log(string.format("  map slot %d: render_id=%s rt=%s", s,
+                okr and tostring(rid) or "err", okm and string.format("0x%08X", mh) or "err"))
+            if okr and type(rid) == "number" and rid > 0 then
+                sc.ids["map_slot" .. s] = rid
+            end
+        end
+        if sc.entity then
+            local oki, eid = call("HUD::_GET_ENTITY_RENDER_TARGET_ID", "h,i32->i32", sc.entity, s)
+            local okh, eh = call("ENTITY::_GET_RENDERTARGET_HASH_OF_ENTITY", "h,i32->u32", sc.entity, s)
+            local okr2, ready = call("ENTITY::_ENTITY_IS_RENDER_TARGET_OF_TYPE_READY", "h,i32->b", sc.entity, s)
+            log(string.format("  entity %s slot %d: render_id=%s rt=%s ready=%s", hex(sc.entity), s,
+                oki and tostring(eid) or "err", okh and string.format("0x%08X", eh) or "err",
+                okr2 and tostring(ready) or "err"))
+            if oki and type(eid) == "number" and eid > 0 then
+                sc.ids["entity_slot" .. s] = eid
+            end
+        end
+    end
+    log(string.format("  FOUND %s (%s) at %.1f %.1f %.1f, %.1f m away", sc.name, sc.pin and "map" or "object",
+        sc.x, sc.y, sc.z, math.sqrt((sc.x - scan.px) ^ 2 + (sc.y - scan.py) ^ 2 + (sc.z - scan.pz) ^ 2)))
+    screens[#screens + 1] = sc
+end
+
 
 local function look_at_model(i: number)
     local m = model_hash(i)
@@ -129,73 +169,75 @@ local function look_at_model(i: number)
         return
     end
     scan.rt_models[#scan.rt_models + 1] = i
-    local hashes = {}
-    for s = 0, n - 1 do
-        local okh, rh = call("GRAPHICS::_GET_RENDERTARGET_HASH_OF_MODEL", "u64,i32->u32", m, s)
-        hashes[#hashes + 1] = okh and string.format("0x%08X", rh) or "?"
-    end
-    log(string.format("model with screen: %s %s slots=%d rt=%s", NAMES[i] or "?", m, n, table.concat(hashes, ",")))
+    local okh, rh = call("GRAPHICS::_GET_RENDERTARGET_HASH_OF_MODEL", "u64,i32->u32", m, 0)
+    local name = NAMES[i] or "?"
 
-    -- Is one of these near the player? Try a map entity (part of the building) first.
+    -- A placed object (script or world object) of this model near the player?
+    local oko, obj = call("OBJECT::GET_CLOSEST_OBJECT_OF_TYPE", "v3,f32,u64,b,b->h",
+        scan.px, scan.py, scan.pz, SCAN_RADIUS, m, false, false)
+    if oko and N.handle_valid(obj) then
+        log(string.format("object %s found (rt 0x%08X)", name, okh and rh or 0))
+        describe_screen({ model = m, name = name, rt_count = n, pin = nil, entity = obj, x = 0, y = 0, z = 0, ids = {} })
+    end
+
+    -- A map entity (part of the building)? Pinning is asynchronous: check it over the next ticks.
     local okp, pin = call("ENTITY::PIN_CLOSEST_MAP_ENTITY", "u64,v3,i32->i32", m, scan.px, scan.py, scan.pz, math.floor(SCAN_RADIUS))
-    if okp and type(pin) == "number" and pin >= 0 then
-        local okq, pinned = call("ENTITY::IS_MAP_ENTITY_PINNED", "i32->b", pin)
-        log(string.format("  pin=%d pinned=%s", pin, tostring(okq and pinned)))
-        if okq and pinned then
-            pins[#pins + 1] = pin
-            local sc: Screen = { model = m, name = NAMES[i] or "?", rt_count = n, pin = pin, entity = nil, x = 0, y = 0, z = 0, ids = {} }
-            local oke, ent = call("ENTITY::_GET_PHYSICAL_ENTITY_OF_PINNED_MAP_ENTITY", "i32->h", pin)
-            if oke and N.handle_valid(ent) then
-                sc.entity = ent
-                local okc, x, y, z = call("ENTITY::GET_ENTITY_COORDS", "h,b->v3", ent, false)
-                if okc then sc.x, sc.y, sc.z = x, y, z end
-            end
-            for s = 0, n - 1 do
-                local okr, rid = call("GRAPHICS::_GET_SCRIPT_RENDER_ID_OF_MAP_ENTITY", "i32,i32->i32", pin, s)
-                local okm, mh = call("ENTITY::_GET_RENDERTARGET_HASH_OF_MAP_ENTITY", "i32,i32->u32", pin, s)
-                log(string.format("  map slot %d: render_id=%s rt=%s", s,
-                    okr and tostring(rid) or "err", okm and string.format("0x%08X", mh) or "err"))
-                if okr and type(rid) == "number" and rid > 0 then
-                    sc.ids["map_slot" .. s] = rid
-                end
-                if sc.entity then
-                    local oki, eid = call("HUD::_GET_ENTITY_RENDER_TARGET_ID", "h,i32->i32", sc.entity, s)
-                    local okh, eh = call("ENTITY::_GET_RENDERTARGET_HASH_OF_ENTITY", "h,i32->u32", sc.entity, s)
-                    local okr2, ready = call("ENTITY::_ENTITY_IS_RENDER_TARGET_OF_TYPE_READY", "h,i32->b", sc.entity, s)
-                    log(string.format("  entity %s slot %d: render_id=%s rt=%s ready=%s", hex(sc.entity), s,
-                        oki and tostring(eid) or "err", okh and string.format("0x%08X", eh) or "err",
-                        okr2 and tostring(ready) or "err"))
-                    if oki and type(eid) == "number" and eid > 0 then
-                        sc.ids["entity_slot" .. s] = eid
-                    end
-                end
-            end
-            log(string.format("  FOUND %s at %.1f %.1f %.1f", sc.name, sc.x, sc.y, sc.z))
-            screens[#screens + 1] = sc
-        end
+    if okp and type(pin) == "number" and pin > 0 then
+        pending[#pending + 1] = { pin = pin, model = m, name = name, rt_count = n, until_ms = vise.perf.now_ms() + 4000 }
     end
 end
 
-local function scan_tick()
-    local last = math.min(scan.next + MODELS_PER_TICK - 1, MODEL_COUNT)
-    for i = scan.next, last do
-        look_at_model(i)
-    end
-    scan.next = last + 1
-    if scan.next > MODEL_COUNT then
-        scan.active = false
-        -- Build the list of ways to try on the TV.
-        ways = {}
-        for _, sc in screens do
-            for label, id in sc.ids do
-                ways[#ways + 1] = { label = sc.name .. " " .. label, id = id, screen = sc }
-            end
-            if sc.entity then
-                ways[#ways + 1] = { label = sc.name .. " own render target", id = -1, screen = sc }
-            end
+local function poll_pins()
+    local still: { PendingPin } = {}
+    local now = vise.perf.now_ms()
+    for _, p in pending do
+        local okq, pinned = call("ENTITY::IS_MAP_ENTITY_PINNED", "i32->b", p.pin)
+        if okq and pinned then
+            pins[#pins + 1] = p.pin
+            log(string.format("map entity %s pinned (pin %d)", p.name, p.pin))
+            local sc: Screen = { model = p.model, name = p.name, rt_count = p.rt_count, pin = p.pin, entity = nil, x = 0, y = 0, z = 0, ids = {} }
+            local oke, ent = call("ENTITY::_GET_PHYSICAL_ENTITY_OF_PINNED_MAP_ENTITY", "i32->h", p.pin)
+            if oke and N.handle_valid(ent) then sc.entity = ent end
+            describe_screen(sc)
+        elseif now < p.until_ms then
+            still[#still + 1] = p
+        else
+            call("ENTITY::_UNPIN_MAP_ENTITY", "i32->", p.pin) -- nothing of that model nearby
         end
-        say(string.format("scan done: %d models have screens, %d near you, %d ways to try (NUMPAD3)",
-            #scan.rt_models, #screens, #ways))
+    end
+    pending = still
+end
+
+local function finish_scan()
+    scan.active = false
+    -- Build the list of ways to try on the TV.
+    ways = {}
+    for _, sc in screens do
+        for label, id in sc.ids do
+            ways[#ways + 1] = { label = sc.name .. " " .. label, id = id, screen = sc }
+        end
+        if sc.entity then
+            ways[#ways + 1] = { label = sc.name .. " own render target", id = -1, screen = sc }
+        end
+    end
+    local names = {}
+    for _, i in scan.rt_models do names[#names + 1] = NAMES[i] or "?" end
+    log("models with screens: " .. table.concat(names, ", "))
+    say(string.format("scan done: %d models have screens, %d near you, %d ways to try (NUMPAD3)",
+        #scan.rt_models, #screens, #ways))
+end
+
+local function scan_tick()
+    if scan.next <= MODEL_COUNT then
+        local last = math.min(scan.next + MODELS_PER_TICK - 1, MODEL_COUNT)
+        for i = scan.next, last do
+            look_at_model(i)
+        end
+        scan.next = last + 1
+    end
+    poll_pins()
+    if scan.next > MODEL_COUNT and #pending == 0 then
+        finish_scan()
     end
 end
 
@@ -314,6 +356,11 @@ local function stop_all()
         call("ENTITY::_UNPIN_MAP_ENTITY", "i32->", p)
     end
     pins = {}
+    for _, p in pending do
+        call("ENTITY::_UNPIN_MAP_ENTITY", "i32->", p.pin)
+    end
+    pending = {}
+    scan.active = false
     vise.gameui.texture_set_release(STOCK_PIC)
     if our_pic then
         vise.gameui.picture_release(our_pic :: string)
