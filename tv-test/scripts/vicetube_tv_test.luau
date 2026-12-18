@@ -1,4 +1,4 @@
--- ViceTube TV test v0.17 (step 2 of the ViceTube plan).
+-- ViceTube TV test v0.18 (step 2 of the ViceTube plan).
 -- Finds TVs near you and tries to put a test picture on the TV's own screen.
 -- Everything it learns goes to vise.log, lines start with "[ViceTube]".
 --
@@ -10,7 +10,7 @@
 --   NUMPAD3  ViceTube channel on/off + plays a test YouTube video with sound
 --   NUMPAD9  ViceTube channel on/off + plays the test clip (clip.mp4, with beeps)
 --   NUMPAD8  open/close the ViceTube phone app (also opens from its phone tile)
---   NUMPAD7  auto test: 8 tries on the found TV, 4 s each (press again to stop)
+--   NUMPAD7  (app open) switch how the app is drawn on the phone: own screen / phone's screen
 --   NUMPAD6  single ways, one per press
 --   NUMPAD0  stop all tests and clean up
 --
@@ -1138,10 +1138,6 @@ local function app_open(via_tile: boolean)
     app.closed_for = 0
     app.screen = "list"
     pcall(vise.gameui.phone.overlay_set, 0x56544245, true, "ViceTube")
-    if CACHE_OK and not app.prepared then
-        app.prepared = true
-        pcall(vise.events.emit, "vicetube.prepare", nil)
-    end
     if #app.items == 0 and not app.loading then app_search(HOME_Q, "Home") end
     log("app: opened" .. (if via_tile then " from the phone" else " with NUMPAD8"))
 end
@@ -1205,10 +1201,23 @@ local function open_keyboard()
     end
 end
 
--- Buttons: the game's own menu actions (any pad the game reads, DualSense
--- included) and vise.input (keyboard + pads), whichever comes first.
+-- Buttons: the game's control actions (any pad the game reads, DualSense
+-- included) on the player and frontend control sets, plus vise.input.
+-- The phone's own actions come first: while our app is up we read them and
+-- switch them off, so the stock phone under us doesn't move.
 local ACT_ORDER = { "up", "down", "left", "right", "accept", "back" }
-local ACT: { [string]: { number } } = {
+local ACT_NAMES: { [string]: { string } } = {
+    up = { "INPUT_CELLPHONE_UP", "INPUT_PHONE_UP", "INPUT_GAME_MENU_UP", "INPUT_SCRIPT_PAD_UP", "INPUT_FRONTEND_UP", "INPUT_UI_UP" },
+    down = { "INPUT_CELLPHONE_DOWN", "INPUT_PHONE_DOWN", "INPUT_GAME_MENU_DOWN", "INPUT_SCRIPT_PAD_DOWN", "INPUT_FRONTEND_DOWN", "INPUT_UI_DOWN" },
+    left = { "INPUT_CELLPHONE_LEFT", "INPUT_PHONE_LEFT", "INPUT_GAME_MENU_LEFT", "INPUT_SCRIPT_PAD_LEFT", "INPUT_FRONTEND_LEFT", "INPUT_UI_LEFT" },
+    right = { "INPUT_CELLPHONE_RIGHT", "INPUT_PHONE_RIGHT", "INPUT_GAME_MENU_RIGHT", "INPUT_SCRIPT_PAD_RIGHT", "INPUT_FRONTEND_RIGHT", "INPUT_UI_RIGHT" },
+    accept = { "INPUT_CELLPHONE_SELECT", "INPUT_CELLPHONE_ACCEPT", "INPUT_PHONE_SELECT", "INPUT_PHONE_ACCEPT", "INPUT_GAME_MENU_ACCEPT",
+        "INPUT_FRONTEND_ACCEPT", "INPUT_SCRIPT_RDOWN", "INPUT_UI_ACCEPT" },
+    back = { "INPUT_CELLPHONE_CANCEL", "INPUT_CELLPHONE_BACK", "INPUT_PHONE_CANCEL", "INPUT_PHONE_BACK", "INPUT_GAME_MENU_CANCEL",
+        "INPUT_FRONTEND_CANCEL", "INPUT_SCRIPT_RRIGHT", "INPUT_UI_CANCEL" },
+}
+-- the kit's menu actions (traced in game), in case the names above miss
+local ACT_RAW: { [string]: { number } } = {
     up = { 0x911CB09E, 0x0DC15ADD, 0x6319DB71 },
     down = { 0x4403F97F, 0xB1DA5574, 0x05CA7C52 },
     left = { 0xAD7FCC5B, 0x1AF81D9E, 0xA65EBAB4 },
@@ -1216,6 +1225,20 @@ local ACT: { [string]: { number } } = {
     accept = { 0x43DBF61F, 0x37933367, 0xC7B5340A },
     back = { 0x308588E6, 0x22A3B800, 0x156F7119 },
 }
+local ACT: { [string]: { { h: number, name: string } } } = {}
+for _, a in ipairs(ACT_ORDER) do
+    local list = {}
+    local seen: { [number]: boolean } = {}
+    for _, n in ipairs(ACT_NAMES[a]) do
+        local h = vise.joaat(n)
+        if not seen[h] then seen[h] = true table.insert(list, { h = h, name = n }) end
+    end
+    for _, h in ipairs(ACT_RAW[a]) do
+        if not seen[h] then seen[h] = true table.insert(list, { h = h, name = string.format("0x%08X", h) }) end
+    end
+    ACT[a] = list
+end
+local PAD_SETS = { 0, 2 }
 local ACT_KEYS: { [string]: { string } } = {
     up = { "UP" }, down = { "DOWN" }, left = { "LEFT" }, right = { "RIGHT" },
     accept = { "RETURN" }, back = { "BACK" },
@@ -1229,22 +1252,29 @@ local function read_action(): string?
     local how = ""
     for _, name in ipairs(ACT_ORDER) do
         local down = false
-        for _, h in ipairs(ACT[name]) do
-            local ok, r = call("PAD::IS_CONTROL_PRESSED", "i32,u32->b", 0, h)
-            if ok and r == true then down = true break end
+        local which = ""
+        for _, act in ipairs(ACT[name]) do
+            for _, pad in ipairs(PAD_SETS) do
+                local ok, r = call("PAD::IS_CONTROL_PRESSED", "i32,u32->b", pad, act.h)
+                if ok and r == true then
+                    down, which = true, act.name .. "@" .. pad
+                    break
+                end
+            end
+            if down then break end
         end
         local was = app.prev[name] == true
         app.prev[name] = down
-        if down and not was and hit == nil then hit, how = name, "game" end
+        if down and not was and hit == nil then hit, how = name, which end
         if hit == nil then
             for _, k in ipairs(ACT_KEYS[name]) do
                 local ok, r = pcall(vise.input.just_pressed, k)
-                if ok and r == true then hit, how = name, "key" break end
+                if ok and r == true then hit, how = name, "key " .. k break end
             end
         end
         if hit == nil then
             local ok, r = pcall(vise.input.pad_just_pressed, ACT_PAD[name])
-            if ok and r == true then hit, how = name, "pad" end
+            if ok and r == true then hit, how = name, "vise pad " .. ACT_PAD[name] end
         end
     end
     if hit == nil then return nil end
@@ -1252,17 +1282,20 @@ local function read_action(): string?
     local now = clock_ms
     if hit == app.last_act and now - app.last_act_at < 120 then return nil end
     app.last_act, app.last_act_at = hit, now
-    if not app.said[how] then
-        app.said[how] = true
-        log("app: buttons read through " .. how)
+    local said_key = hit .. how
+    if not app.said[said_key] then
+        app.said[said_key] = true
+        log("app: " .. hit .. " came from " .. how)
     end
     return hit
 end
 
 local function block_phone_buttons()
     for _, name in ipairs(ACT_ORDER) do
-        for _, h in ipairs(ACT[name]) do
-            call("PAD::DISABLE_CONTROL_ACTION", "i32,u32,b->", 0, h, false)
+        for _, act in ipairs(ACT[name]) do
+            for _, pad in ipairs(PAD_SETS) do
+                call("PAD::DISABLE_CONTROL_ACTION", "i32,u32,b->", pad, act.h, false)
+            end
         end
     end
 end
@@ -1321,29 +1354,305 @@ local function app_act(a: string)
     end
 end
 
-local function app_load_fonts()
-    if app.fonts_ready or not CACHE_OK or not vise.ui.available() then return end
-    local _, vh = vise.ui.viewport_size()
-    local px = math.max(14, math.floor((vh or 1080) * 0.0165))
-    local f = vise.ui.load_font("vicetube_cache/ui.ttf", px)
-    local fb = vise.ui.load_font("vicetube_cache/ui_bold.ttf", math.floor(px * 1.1))
-    local fs = vise.ui.load_font("vicetube_cache/ui.ttf", math.floor(px * 0.85))
-    if f ~= nil and fb ~= nil then
-        app.font, app.bold, app.small, app.font_px = f, fb, fs, px
-        app.fonts_ready = true
-        log("app: fonts loaded, " .. px .. " px")
+
+local function dur_text(d: any): string
+    local s = tonumber(d) or 0
+    if s <= 0 then return "" end
+    local h = math.floor(s / 3600)
+    local m = math.floor((s % 3600) / 60)
+    local sec = math.floor(s % 60)
+    if h > 0 then return string.format("%d:%02d:%02d", h, m, sec) end
+    return string.format("%d:%02d", m, sec)
+end
+
+------------------------------------------------------------------------
+-- Drawing the app ON the phone (the phone's own screen, game sprites)
+------------------------------------------------------------------------
+-- "own": our render target goes on the phone's screen (like the TV).
+-- "phone": we draw into the phone's own screen target.
+-- NUMPAD7 switches while the app is open.
+local glass = {
+    mode = "own",
+    phone = nil :: string?,
+    rid = 0,
+    own = 0,
+    bound = nil :: string?,
+    find_wait = 0.0,
+    said = {} :: { [string]: boolean },
+    pics = {} :: { [string]: any },
+    pic_order = {} :: { string },
+}
+local GW, GH = 864, 1536 -- the phone's screen layout size (MV_Phone)
+
+local okd, Draw = pcall(require, "ui_kit_draw")
+if not okd then Draw = nil end
+
+local function glass_say(key: string, msg: string)
+    if not glass.said[key] then
+        glass.said[key] = true
+        log(msg)
     end
+end
+
+-- The phone in the player's hand
+local function find_phone(): string?
+    local okp, ped = call("PLAYER::PLAYER_PED_ID", "->h")
+    if not okp or ped == nil then return nil end
+    for _, side in ipairs({ "RIGHT", "LEFT" }) do
+        local ok, e = call("ENTITY::_GET_ENTITY_ATTACHED_TO_PED_" .. side .. "_HAND", "h->h", ped)
+        if ok and type(e) == "string" and e ~= string.rep("\0", #e) then
+            local okh, rt = call("ENTITY::_GET_RENDERTARGET_HASH_OF_ENTITY", "h,i32->u32", e, 0)
+            local okr, rid = call("HUD::_GET_ENTITY_RENDER_TARGET_ID", "h,i32->i32", e, 0)
+            glass_say("phone" .. side .. tostring(rt), string.format("app: %s hand holds %s, screen hash %s, render id %s",
+                side, hex(e), tostring(okh and rt), tostring(okr and rid)))
+            if okh and type(rt) == "number" and rt ~= 0 then
+                return e
+            end
+        end
+    end
+    return nil
+end
+
+local function glass_unbind()
+    if glass.bound ~= nil then
+        call("GRAPHICS::_UPDATE_RENDER_TARGET_ON_ENTITY", "h,i32,i32->i32", glass.bound, 0, -1)
+        call("GRAPHICS::_REMOVE_PER_ENTITY_RENDER_TARGET", "h->", glass.bound)
+        log("app: gave the phone its own screen back")
+        glass.bound = nil
+    end
+end
+
+-- Finds the phone and the render id to draw into. Returns false while not ready.
+local function glass_ready(dt: number): boolean
+    glass.find_wait -= dt
+    if glass.phone == nil or glass.find_wait <= 0 then
+        glass.find_wait = 1.0
+        local p = find_phone()
+        if p ~= glass.phone then
+            glass_unbind()
+            glass.phone = p
+            glass.rid = 0
+        end
+    end
+    if glass.phone == nil then
+        glass_say("nophone", "app: no phone found in the player's hands")
+        return false
+    end
+    local phone = glass.phone :: string
+    if glass.mode == "own" then
+        if glass.own == 0 then
+            local ok, id = call("GRAPHICS::_ALLOCATE_RENDER_TARGET", "i32,i32,i32,b->i32", 512, 512, 0x1C, false)
+            if ok and type(id) == "number" and id > 0 then
+                glass.own = id
+                log("app: own phone screen " .. id)
+            else
+                glass_say("alloc", "app: could not make a phone screen")
+                return false
+            end
+        end
+        if glass.bound ~= phone then
+            local ok, r = call("GRAPHICS::_UPDATE_RENDER_TARGET_ON_ENTITY", "h,i32,i32->i32", phone, 0, glass.own)
+            log("app: put our screen on the phone: " .. tostring(ok and r))
+            glass.bound = phone
+        end
+        glass.rid = glass.own
+    else
+        glass_unbind()
+        if glass.rid == 0 then
+            local ok, rid = call("HUD::_GET_ENTITY_RENDER_TARGET_ID", "h,i32->i32", phone, 0)
+            if ok and type(rid) == "number" and rid > 0 then
+                glass.rid = rid
+                log("app: drawing into the phone's own screen " .. rid)
+            else
+                glass_say("norid", "app: the phone has no screen id (" .. tostring(rid) .. ")")
+                return false
+            end
+        end
+    end
+    return true
+end
+
+local function glass_close()
+    glass_unbind()
+    glass.phone = nil
+    glass.rid = 0
+end
+
+-- Thumbnails as game pictures (at most 12 held; the game holds 32 sets in all)
+local function thumb_pic(id: string): any
+    local p = glass.pics[id]
+    if p ~= nil then return if p == false then nil else p end
+    if not (CACHE_OK and app.thumbs[id]) then return nil end
+    local name = "vt_" .. id
+    local ok, key = pcall(vise.gameui.picture_load, "vicetube_cache/" .. id .. ".jpg", name)
+    if ok and type(key) == "string" then
+        p = { key = key, name = name }
+        glass.pics[id] = p
+        table.insert(glass.pic_order, id)
+        while #glass.pic_order > 12 do
+            local old = table.remove(glass.pic_order, 1) :: string
+            local op = glass.pics[old]
+            if type(op) == "table" then pcall(vise.gameui.picture_release, op.key) end
+            glass.pics[old] = nil
+        end
+        return p
+    end
+    glass.pics[id] = false
+    return nil
+end
+
+local WHITE = { 255, 255, 255, 1 }
+local MUTED = { 170, 170, 170, 1 }
+local DARK = { 15, 15, 15, 1 }
+local CARD = { 39, 39, 39, 1 }
+local SEL = { 60, 60, 60, 1 }
+local RED = { 235, 30, 40, 1 }
+local BLACK = { 0, 0, 0, 1 }
+
+local function g_thumb(id: string, x: number, y: number, w: number, h: number)
+    local D = Draw :: any
+    local p = thumb_pic(id)
+    if p ~= nil then
+        D.image(p, x, y, w, h, WHITE)
+    else
+        D.round_rect(x, y, w, h, 8, CARD)
+        D.round_rect(x + w / 2 - 14, y + h / 2 - 10, 28, 20, 6, SEL)
+    end
+end
+
+local function g_logo(x: number, y: number)
+    local D = Draw :: any
+    D.round_rect(x, y, 40, 28, 8, RED)
+    for i = 0, 11 do
+        local hh = (12 - i) * 0.9
+        D.rect(x + 15 + i, y + 14 - hh, 1.2, hh * 2, WHITE)
+    end
+end
+
+-- Lays the app out in UI units: 1080 high, 607.5 wide (the phone's 9:16)
+local function glass_paint()
+    local D = Draw :: any
+    local W, H = D.width(), D.height()
+    D.rect(0, 0, W, H, DARK)
+    -- top bar
+    g_logo(24, 28)
+    D.text("ViceTube", 74, 26, { size = 34, color = WHITE, face = "bold" })
+    if chan.on then
+        D.text(if chan.user_paused then "PAUSED" else "ON TV", W - 24, 32, { size = 24, color = RED, face = "bold", align = "right" })
+    end
+    local y = 84
+    if app.screen == "video" and app.pick ~= nil then
+        local it = app.pick
+        local tw = W - 48
+        local th = tw * 9 / 16
+        g_thumb(tostring(it.id), 24, y, tw, th)
+        y += th + 20
+        local _, hh = D.text(tostring(it.title), 24, y, { size = 30, color = WHITE, face = "bold", wrap = tw })
+        y += (hh or 40) + 10
+        local meta = tostring(it.channel or "")
+        local d = dur_text(it.dur)
+        if d ~= "" then meta = meta .. "   " .. d end
+        D.text(meta, 24, y, { size = 24, color = MUTED, max_width = tw })
+        y += 56
+        local bw, bh = (W - 72) / 2, 64
+        D.round_rect(24, y, bw, bh, bh / 2, RED)
+        if app.vbtn == 1 then D.frame(24, y, bw, bh, 3, WHITE) end
+        D.text(if chan.on then "Play on TV" else "Cast to TV", 24 + bw / 2, y + 16, { size = 28, color = WHITE, face = "bold", align = "center" })
+        D.round_rect(48 + bw, y, bw, bh, bh / 2, CARD)
+        if app.vbtn == 2 then D.frame(48 + bw, y, bw, bh, 3, WHITE) end
+        D.text("Back", 48 + bw + bw / 2, y + 16, { size = 28, color = WHITE, face = "bold", align = "center" })
+    else
+        -- chips
+        local list = chips()
+        local chip_h = 52
+        local widths = {}
+        for i, c in ipairs(list) do
+            local w = D.measure(c, 26)
+            widths[i] = (w or 60) + 40
+        end
+        local before = 0
+        for i = 1, app.chip - 1 do before += widths[i] + 12 end
+        local x = 24 - math.max(0, before + widths[math.clamp(app.chip, 1, #list)] - (W - 48))
+        for i, c in ipairs(list) do
+            local on = app.row == 0 and i == app.chip
+            local active = c == app.title
+            local bg = if on then WHITE elseif active then SEL else CARD
+            D.round_rect(x, y, widths[i], chip_h, chip_h / 2, bg)
+            D.text(c, x + 20, y + 12, { size = 26, color = if on then BLACK else WHITE, face = "bold" })
+            x += widths[i] + 12
+        end
+        y += chip_h + 20
+        local bottom = H - (if app.now ~= nil and chan.on then 84 else 16)
+        if app.loading then
+            D.text("Loading " .. app.title .. "...", 24, y + 10, { size = 28, color = MUTED })
+        elseif #app.items == 0 then
+            D.text(if app.why ~= "" then app.why else "Nothing here yet", 24, y + 10, { size = 26, color = MUTED, wrap = W - 48 })
+        else
+            local row_h = 150
+            local fit = math.max(1, math.floor((bottom - y) / row_h))
+            if app.row > 0 then
+                if app.row <= app.scroll then app.scroll = app.row - 1 end
+                if app.row > app.scroll + fit then app.scroll = app.row - fit end
+            else
+                app.scroll = 0
+            end
+            for i = app.scroll + 1, math.min(#app.items, app.scroll + fit) do
+                if D.full() then break end
+                local it = app.items[i]
+                local ry = y + (i - app.scroll - 1) * row_h
+                if i == app.row then D.round_rect(12, ry - 8, W - 24, row_h - 6, 14, SEL) end
+                local tw, th = 224, 126
+                g_thumb(tostring(it.id), 24, ry, tw, th)
+                local d = dur_text(it.dur)
+                if d ~= "" then
+                    local dw = (D.measure(d, 20) or 40) + 12
+                    D.round_rect(24 + tw - dw - 6, ry + th - 34, dw, 28, 6, { 0, 0, 0, 0.8 })
+                    D.text(d, 24 + tw - dw, ry + th - 32, { size = 20, color = WHITE })
+                end
+                local tx = 24 + tw + 18
+                local maxw = W - 24 - tx
+                local _, hh = D.text(tostring(it.title), tx, ry, { size = 24, color = WHITE, wrap = maxw, max_width = maxw })
+                local lines = math.min(2, math.max(1, math.floor(((hh or 30) + 5) / 30)))
+                D.text(tostring(it.channel or ""), tx, ry + math.min(hh or 30, 64) + 8, { size = 20, color = MUTED, max_width = maxw })
+                local _ = lines
+            end
+        end
+        -- now playing bar
+        if app.now ~= nil and chan.on then
+            D.rect(0, H - 76, W, 76, CARD)
+            D.rect(0, H - 76, W * 0.35, 4, RED)
+            D.text((if chan.user_paused then "Paused: " else "On TV: ") .. tostring(app.now.title), 24, H - 56,
+                { size = 24, color = WHITE, max_width = W - 48 })
+        end
+    end
+    if app.status ~= "" and clock_ms < app.status_until then
+        local mw = (D.measure(app.status, 24) or 200) + 40
+        D.round_rect((W - mw) / 2, H - 170, mw, 52, 26, SEL)
+        D.text(app.status, W / 2, H - 158, { size = 24, color = WHITE, align = "center" })
+    end
+end
+
+local function glass_tick(dt: number)
+    if Draw == nil then
+        glass_say("nodraw", "app: ui_kit_draw is missing, can't draw on the phone")
+        return
+    end
+    if not glass_ready(dt) then return end
+    local D = Draw :: any
+    D.begin_frame(dt)
+    D.set_screen(GW, GH)
+    call("GRAPHICS::SET_SCRIPT_GFX_DRAW_ORDER", "i32->", 4)
+    call("HUD::SET_TEXT_RENDER_ID", "i32->", glass.rid)
+    local ok, err = pcall(glass_paint)
+    call("HUD::SET_TEXT_RENDER_ID", "i32->", default_rid)
+    D.end_frame()
+    D.set_screen(1920, 1080)
+    if not ok then glass_say("paint" .. tostring(err), "app: drawing failed: " .. tostring(err)) end
+    glass_say("drawn" .. glass.mode, "app: drawing on the phone (" .. glass.mode .. ", screen " .. glass.rid .. ", backend " .. tostring(D.backend()) .. ")")
 end
 
 local font_wait = 0.0
 local function app_tick(dt: number)
-    if CACHE_OK and not app.fonts_ready then
-        font_wait -= dt
-        if font_wait <= 0 then
-            font_wait = 2
-            pcall(app_load_fonts)
-        end
-    end
     icon_step()
     tile_step()
     if app.tile ~= nil then
@@ -1351,7 +1660,12 @@ local function app_tick(dt: number)
         if ok and type(n) == "number" and n > 0 and not app.open then app_open(true) end
     end
     if I_pressed("NUMPAD8") then
-        if app.open then app_close() else app_open(false) end
+        if app.open then
+            app_close()
+            glass_close()
+        else
+            app_open(false)
+        end
     end
     if app.kb_open or app.kb_linger > 0 then
         local okui, UI = pcall(require, "ui_kit")
@@ -1365,14 +1679,28 @@ local function app_tick(dt: number)
         local ok, is_open = pcall(vise.gameui.phone.is_open)
         if ok and is_open == false then
             app.closed_for += dt
-            if app.closed_for > 0.3 then app_close() return end
+            if app.closed_for > 0.3 then
+                app_close()
+                glass_close()
+                return
+            end
         else
             app.closed_for = 0
         end
     end
+    if I_pressed("NUMPAD7") then
+        glass_close()
+        glass.mode = if glass.mode == "own" then "phone" else "own"
+        say("phone drawing way: " .. glass.mode)
+    end
     local a = read_action()
     block_phone_buttons()
     if a ~= nil then app_act(a) end
+    if not app.open then
+        glass_close()
+        return
+    end
+    glass_tick(dt)
 end
 
 pcall(vise.events.on, "vicetube.results", function(p: any)
@@ -1391,233 +1719,6 @@ pcall(vise.events.on, "vicetube.ready", function(p: any)
 end)
 
 ------------------------------------------------------------------------
--- Drawing the app on the phone screen (overlay, render thread: no natives)
-------------------------------------------------------------------------
-local wrap_cache: { [string]: { string } } = {}
-
-local function text_w(t: string, font: number?): number
-    local ok, w = pcall(vise.ui.measure_text, t, font)
-    if ok and type(w) == "number" then return w end
-    return #t * 7
-end
-
-local function wrap(t: string, maxw: number, font: number?, lines: number): { string }
-    local key = t .. "|" .. math.floor(maxw) .. "|" .. tostring(font) .. "|" .. lines
-    local hit = wrap_cache[key]
-    if hit then return hit end
-    local out = {}
-    local cur = ""
-    local words = string.split(t, " ")
-    local i = 1
-    while i <= #words do
-        local w = words[i]
-        local try = if cur == "" then w else cur .. " " .. w
-        if text_w(try, font) <= maxw or cur == "" then
-            cur = try
-            i += 1
-        else
-            table.insert(out, cur)
-            cur = ""
-            if #out == lines then break end
-        end
-    end
-    if #out < lines and cur ~= "" then table.insert(out, cur) end
-    if i <= #words and #out > 0 then
-        local last = out[#out]
-        while #last > 1 and text_w(last .. "...", font) > maxw do last = string.sub(last, 1, -2) end
-        out[#out] = last .. "..."
-    end
-    if #out == 1 and text_w(out[1], font) > maxw then
-        local last = out[1]
-        while #last > 1 and text_w(last .. "...", font) > maxw do last = string.sub(last, 1, -2) end
-        out[1] = last .. "..."
-    end
-    wrap_cache[key] = out
-    return out
-end
-
-local function dur_text(d: any): string
-    local s = tonumber(d) or 0
-    if s <= 0 then return "" end
-    local h = math.floor(s / 3600)
-    local m = math.floor((s % 3600) / 60)
-    local sec = math.floor(s % 60)
-    if h > 0 then return string.format("%d:%02d:%02d", h, m, sec) end
-    return string.format("%d:%02d", m, sec)
-end
-
-local function phone_rect(): (number, number, number, number)
-    local vw, vh = vise.ui.viewport_size()
-    if not vw or vw <= 0 then vw, vh = 1920, 1080 end
-    local x, y, w, h = 0.775, 0.445, 0.175, 0.485
-    local ok, rx, ry, rw, rh = pcall(vise.gameui.phone.screen_rect)
-    if ok and type(rx) == "number" and type(rw) == "number" then x, y, w, h = rx, ry, rw, rh end
-    return math.floor(x * vw), math.floor(y * vh), math.floor(w * vw), math.floor(h * vh)
-end
-
-local function thumb(id: string, x: number, y: number, w: number, h: number, s: number)
-    vise.ui.draw_rect(x, y, w, h, 0.16, 0.16, 0.16, 1, 6 * s)
-    if CACHE_OK and app.thumbs[id] then
-        vise.ui.draw_image("vicetube_cache/" .. id .. ".jpg", x, y, w, h, 1, 1, 1, 1)
-    else
-        local cx, cy = x + w / 2, y + h / 2
-        vise.ui.draw_rect(cx - 10 * s, cy - 7 * s, 20 * s, 14 * s, 0.35, 0.35, 0.35, 1, 4 * s)
-    end
-end
-
-local function draw_logo(x: number, y: number, s: number)
-    vise.ui.draw_rect(x, y, 26 * s, 18 * s, 0.92, 0.12, 0.16, 1, 5 * s)
-    for i = 0, 7 do
-        local hh = (7 - i) * s
-        vise.ui.draw_line(x + (10 + i) * s, y + 9 * s - hh, x + (10 + i) * s, y + 9 * s + hh, 1, 1, 1, 1, 1.2 * s)
-    end
-end
-
-local function app_draw()
-    if not app.open or app.kb_open then return end
-    local X, Y, W, H = phone_rect()
-    local s = W / 360
-    local F, B, S = app.font, app.bold, app.small
-    local lh = if app.font_px > 0 then app.font_px * 1.25 else 16 * s
-    vise.ui.push_clip_rect(X, Y, W, H)
-    vise.ui.draw_rect(X, Y, W, H, 0.06, 0.06, 0.06, 1, 12 * s)
-
-    -- top bar
-    draw_logo(X + 12 * s, Y + 14 * s, s)
-    vise.ui.draw_text(X + 44 * s, Y + 12 * s, "ViceTube", 1, 1, 1, 1, B)
-    if chan.on then
-        vise.ui.draw_text(X + W - 70 * s, Y + 14 * s, "ON TV", 0.95, 0.3, 0.3, 1, S)
-    end
-    local cy = Y + 46 * s
-
-    if app.screen == "video" and app.pick ~= nil then
-        local it = app.pick
-        local tw = W - 24 * s
-        local th = tw * 9 / 16
-        thumb(tostring(it.id), X + 12 * s, cy, tw, th, s)
-        local ty = cy + th + 10 * s
-        for _, line in ipairs(wrap(tostring(it.title), tw, B, 3)) do
-            vise.ui.draw_text(X + 12 * s, ty, line, 1, 1, 1, 1, B)
-            ty += lh
-        end
-        local meta = tostring(it.channel or "")
-        local d = dur_text(it.dur)
-        if d ~= "" then meta = meta .. "  ·  " .. d end
-        vise.ui.draw_text(X + 12 * s, ty + 2 * s, meta, 0.67, 0.67, 0.67, 1, S)
-        ty += lh + 16 * s
-        local bw = (W - 36 * s) / 2
-        local bh = 40 * s
-        -- Cast button (red) and Back
-        local sel1, sel2 = app.vbtn == 1, app.vbtn == 2
-        vise.ui.draw_rect(X + 12 * s, ty, bw, bh, 0.92, 0.12, 0.16, 1, bh / 2)
-        if sel1 then vise.ui.draw_rect_outline(X + 12 * s, ty, bw, bh, 1, 1, 1, 1, bh / 2, 2.5 * s) end
-        local t1 = if chan.on then "Play on TV" else "Cast to TV"
-        vise.ui.draw_text(X + 12 * s + (bw - text_w(t1, B)) / 2, ty + (bh - lh) / 2, t1, 1, 1, 1, 1, B)
-        local bx2 = X + 24 * s + bw
-        vise.ui.draw_rect(bx2, ty, bw, bh, 0.2, 0.2, 0.2, 1, bh / 2)
-        if sel2 then vise.ui.draw_rect_outline(bx2, ty, bw, bh, 1, 1, 1, 1, bh / 2, 2.5 * s) end
-        vise.ui.draw_text(bx2 + (bw - text_w("Back", B)) / 2, ty + (bh - lh) / 2, "Back", 1, 1, 1, 1, B)
-    else
-        -- chips
-        local list = chips()
-        local chip_h = 30 * s
-        local x = X + 10 * s
-        -- keep the chosen chip in view
-        local widths = {}
-        for i, c in ipairs(list) do widths[i] = text_w(c, F) + 24 * s end
-        local before = 0
-        for i = 1, app.chip - 1 do before += widths[i] + 8 * s end
-        local shift = math.max(0, before + widths[math.clamp(app.chip, 1, #list)] - (W - 20 * s))
-        x -= shift
-        for i, c in ipairs(list) do
-            local on = app.row == 0 and i == app.chip
-            local active = c == app.title
-            if on then
-                vise.ui.draw_rect(x, cy, widths[i], chip_h, 1, 1, 1, 1, chip_h / 2)
-                vise.ui.draw_text(x + 12 * s, cy + (chip_h - lh) / 2, c, 0.05, 0.05, 0.05, 1, F)
-            else
-                local g = if active then 0.32 else 0.15
-                vise.ui.draw_rect(x, cy, widths[i], chip_h, g, g, g, 1, chip_h / 2)
-                vise.ui.draw_text(x + 12 * s, cy + (chip_h - lh) / 2, c, 1, 1, 1, 1, F)
-            end
-            x += widths[i] + 8 * s
-        end
-        cy += chip_h + 10 * s
-
-        -- the list
-        local bottom = Y + H - (if app.now ~= nil and chan.on then 44 * s else 8 * s)
-        if app.loading then
-            vise.ui.draw_text(X + 14 * s, cy + 10 * s, "Loading " .. app.title .. "...", 0.7, 0.7, 0.7, 1, F)
-        elseif #app.items == 0 then
-            local msg = if app.why ~= "" then app.why else "Nothing here yet"
-            for i, line in ipairs(wrap(msg, W - 28 * s, F, 4)) do
-                vise.ui.draw_text(X + 14 * s, cy + 10 * s + (i - 1) * lh, line, 0.7, 0.7, 0.7, 1, F)
-            end
-        else
-            local row_h = 84 * s
-            local fit = math.max(1, math.floor((bottom - cy) / row_h))
-            if app.row > 0 then
-                if app.row <= app.scroll then app.scroll = app.row - 1 end
-                if app.row > app.scroll + fit then app.scroll = app.row - fit end
-            else
-                app.scroll = 0
-            end
-            for i = app.scroll + 1, math.min(#app.items, app.scroll + fit) do
-                local it = app.items[i]
-                local ry = cy + (i - app.scroll - 1) * row_h
-                if i == app.row then
-                    vise.ui.draw_rect(X + 6 * s, ry - 4 * s, W - 12 * s, row_h - 2 * s, 0.17, 0.17, 0.17, 1, 8 * s)
-                end
-                local tw, th = 128 * s, 72 * s
-                thumb(tostring(it.id), X + 10 * s, ry, tw, th, s)
-                local d = dur_text(it.dur)
-                if d ~= "" then
-                    local dw = text_w(d, S) + 8 * s
-                    vise.ui.draw_rect(X + 10 * s + tw - dw - 4 * s, ry + th - lh - 4 * s, dw, lh, 0, 0, 0, 0.8, 3 * s)
-                    vise.ui.draw_text(X + 10 * s + tw - dw, ry + th - lh - 4 * s, d, 1, 1, 1, 1, S)
-                end
-                local tx = X + 10 * s + tw + 10 * s
-                local maxw = X + W - 10 * s - tx
-                local ty = ry
-                for _, line in ipairs(wrap(tostring(it.title), maxw, F, 2)) do
-                    vise.ui.draw_text(tx, ty, line, 1, 1, 1, 1, F)
-                    ty += lh
-                end
-                local ch = wrap(tostring(it.channel or ""), maxw, S, 1)[1]
-                if ch then vise.ui.draw_text(tx, ty + 2 * s, ch, 0.67, 0.67, 0.67, 1, S) end
-            end
-        end
-
-        -- now playing bar
-        if app.now ~= nil and chan.on then
-            local by = Y + H - 40 * s
-            vise.ui.draw_rect(X, by, W, 40 * s, 0.13, 0.13, 0.13, 1, 0)
-            vise.ui.draw_rect(X, by, W * 0.35, 2 * s, 0.92, 0.12, 0.16, 1, 0)
-            local label = (if chan.user_paused then "Paused: " else "On TV: ") .. tostring(app.now.title)
-            vise.ui.draw_text(X + 12 * s, by + (40 * s - lh) / 2, wrap(label, W - 24 * s, F, 1)[1] or "", 1, 1, 1, 1, F)
-        end
-    end
-
-    -- a short message (casting, paused...)
-    if app.status ~= "" and clock_ms < app.status_until then
-        local mw = text_w(app.status, F) + 24 * s
-        local mx = X + (W - mw) / 2
-        local my = Y + H - 96 * s
-        vise.ui.draw_rect(mx, my, mw, 32 * s, 0.2, 0.2, 0.2, 0.95, 16 * s)
-        vise.ui.draw_text(mx + 12 * s, my + (32 * s - lh) / 2, app.status, 1, 1, 1, 1, F)
-    end
-    vise.ui.pop_clip_rect()
-end
-
-pcall(vise.ui.on_hud, function()
-    local ok, err = pcall(app_draw)
-    if not ok and not app.said.draw then
-        app.said.draw = true
-        app.status = "draw error: " .. tostring(err)
-    end
-end)
-
-------------------------------------------------------------------------
 -- Tick
 ------------------------------------------------------------------------
 local started = false
@@ -1629,7 +1730,7 @@ vise.on_tick(function(dt: number)
         started = true
         local ok, r = call("HUD::GET_DEFAULT_SCRIPT_RENDERTARGET_RENDER_ID", "->i32")
         if ok and type(r) == "number" then default_rid = r end
-        log(string.format("loaded v0.17: %d models in list, default render id %d. NUMPAD1 look, NUMPAD5 near, NUMPAD4 old scan, NUMPAD2 screen test, NUMPAD3 ViceTube + YouTube test, NUMPAD9 ViceTube + clip, NUMPAD8 phone app, NUMPAD7 auto TV test, NUMPAD6 single ways, NUMPAD0 stop", (if load_catalog() then MODEL_COUNT else 0), default_rid))
+        log(string.format("loaded v0.18: %d models in list, default render id %d. NUMPAD1 look, NUMPAD5 near, NUMPAD4 old scan, NUMPAD2 screen test, NUMPAD3 ViceTube + YouTube test, NUMPAD9 ViceTube + clip, NUMPAD8 phone app, NUMPAD7 phone drawing way, NUMPAD6 single ways, NUMPAD0 stop", (if load_catalog() then MODEL_COUNT else 0), default_rid))
     end
     local I = vise.input
     if I.just_pressed("NUMPAD1") then look() end
@@ -1643,7 +1744,6 @@ vise.on_tick(function(dt: number)
     end
     if I.just_pressed("NUMPAD3") then if chan.on then chan_off(false); say("normal TV") else chan_on({ url = TEST_URL }) end end
     if I.just_pressed("NUMPAD9") then if chan.on then chan_off(false); say("normal TV") else chan_on({ file = "clip.mp4" }) end end
-    if I.just_pressed("NUMPAD7") then if show.on then show_end() else show_start() end end
     if I.just_pressed("NUMPAD6") then next_way() end
     if I.just_pressed("NUMPAD0") then stop_all() end
 

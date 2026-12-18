@@ -42,6 +42,7 @@ middle of the TV screen.
   NUMPAD 9   same, but plays the test clip
              (beeps once a second).
   NUMPAD 8   open / close the ViceTube phone app
+  NUMPAD 7   (app open) other way of drawing on the phone
              (it also has its own tile on the phone).
              D-pad / arrows move, A / Enter picks,
              B / Backspace goes back.
