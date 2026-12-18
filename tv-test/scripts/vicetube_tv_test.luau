@@ -1,4 +1,4 @@
--- ViceTube TV test v0.21 (step 2 of the ViceTube plan).
+-- ViceTube TV test v0.22 (step 2 of the ViceTube plan).
 -- Finds TVs near you and tries to put a test picture on the TV's own screen.
 -- Everything it learns goes to vise.log, lines start with "[ViceTube]".
 --
@@ -296,6 +296,20 @@ end
 local LOOK_DISTANCE = 15.0
 
 -- Logs an entity and, if its model has screens, adds it as a TV to try.
+-- TV models seen so far (Y apartments, found with the look test). Each TV the
+-- look finds is added, so it is found by itself next time.
+local KNOWN_TVS: { string } = { "0x2EDB4C399C8BFAD6", "0xD7D2BDD6378113FE" }
+local TV_FIND_RADIUS = 12.0
+
+local function remember_tv_model(m: string)
+    if string.sub(m, 1, 2) ~= "0x" then return end
+    for _, k in ipairs(KNOWN_TVS) do
+        if string.upper(k) == string.upper(m) then return end
+    end
+    table.insert(KNOWN_TVS, m)
+    log("remembered TV model " .. m)
+end
+
 local function check_entity(ent: string, why: string): boolean
     local okm, model = call("ENTITY::GET_ENTITY_MODEL", "h->u64", ent)
     local okt, etype = call("ENTITY::GET_ENTITY_TYPE", "h->i32", ent)
@@ -311,6 +325,7 @@ local function check_entity(ent: string, why: string): boolean
     if not (okn and type(n) == "number" and n > 0 and n <= 8) then
         return false
     end
+    remember_tv_model(m)
     for _, sc in screens do
         if sc.entity == ent then return true end
     end
@@ -888,14 +903,56 @@ local TEST_URL = "https://www.youtube.com/watch?v=aqz-KE-bpKQ" -- Big Buck Bunny
 -- set by the phone app: called when the TV gets a screen id (the game can hand out the same one twice)
 local glass_clash: ((id: number) -> ())? = nil
 
+-- Finds the TV without having to face it: the nearest screen of a known TV
+-- model in the same room (interior) as you, within 12 m.
+local function find_tv(): string?
+    local okp, ped = call("PLAYER::PLAYER_PED_ID", "->h")
+    if not okp then return nil end
+    local okx, px, py, pz = call("ENTITY::GET_ENTITY_COORDS", "h,b->v3", ped, true)
+    if not okx then return nil end
+    scan.px, scan.py, scan.pz = px, py, pz
+    local oki, my_room = call("INTERIOR::GET_INTERIOR_FROM_ENTITY", "h->i32", ped)
+    for _, m in ipairs(KNOWN_TVS) do
+        local oko, obj = call("OBJECT::GET_CLOSEST_OBJECT_OF_TYPE", "v3,f32,u64,b,b->h", px, py, pz, TV_FIND_RADIUS, m, false, false)
+        if oko and N.handle_valid(obj) then check_entity(obj, "nearby TV") end
+    end
+    -- apartments can have two TVs (bedroom + living room): the one in your room wins, then the nearest
+    local okk, my_key = call("INTERIOR::GET_ROOM_KEY_FROM_ENTITY", "h->u32", ped)
+    local best: string? = nil
+    local best_score = math.huge
+    local best_d, best_same = 0, false
+    for _, sc in screens do
+        local e = sc.entity
+        if e and N.handle_valid(e) then
+            local okc, x, y, z = call("ENTITY::GET_ENTITY_COORDS", "h,b->v3", e, false)
+            if okc then
+                local d = math.sqrt((x - px) ^ 2 + (y - py) ^ 2 + (z - pz) ^ 2)
+                local okr, inter = call("INTERIOR::GET_INTERIOR_FROM_ENTITY", "h->i32", e)
+                local same_place = not (oki and okr) or inter == my_room
+                local okk2, key = call("INTERIOR::GET_ROOM_KEY_FROM_ENTITY", "h->u32", e)
+                local same_room = okk and okk2 and my_key ~= 0 and key == my_key
+                local score = d + (if same_room then 0 else 100)
+                if d < TV_FIND_RADIUS and same_place and score < best_score then
+                    best, best_score, best_d, best_same = e, score, d, same_room == true
+                end
+            end
+        end
+    end
+    if best ~= nil then
+        log(string.format("channel: found the TV by itself, %.1f m away%s", best_d, if best_same then ", same room" else ""))
+    end
+    return best
+end
+
 local function chan_on(src: any)
-    local ent = show_ent()
+    local ent = find_tv()
     if ent == nil then
-        look() -- find the TV in front of you first
-        ent = show_ent()
+        local before = #screens
+        look() -- last try: the TV in front of you
+        if #screens > before then ent = screens[#screens].entity end
     end
     if ent == nil then
-        say("can't see a TV. Face the TV and press NUMPAD3 again")
+        say("can't find a TV in this room. Look at the TV once and try again (I'll remember it)")
         return
     end
     unskip_all()
@@ -1202,7 +1259,7 @@ local function cast(item: any)
         app_status("Casting to your TV")
     else
         app.now = nil
-        app_status("Can't see the TV. Look at it, then Cast again.")
+        app_status("No TV in this room. Look at it once, then Cast.")
     end
 end
 
@@ -1854,7 +1911,7 @@ vise.on_tick(function(dt: number)
         started = true
         local ok, r = call("HUD::GET_DEFAULT_SCRIPT_RENDERTARGET_RENDER_ID", "->i32")
         if ok and type(r) == "number" then default_rid = r end
-        log(string.format("loaded v0.21: %d models in list, default render id %d. NUMPAD1 look, NUMPAD5 near, NUMPAD4 old scan, NUMPAD2 screen test, NUMPAD3 ViceTube + YouTube test, NUMPAD9 ViceTube + clip, NUMPAD8 phone app, NUMPAD7 phone drawing way, NUMPAD6 single ways, NUMPAD0 stop", (if load_catalog() then MODEL_COUNT else 0), default_rid))
+        log(string.format("loaded v0.22: %d models in list, default render id %d. NUMPAD1 look, NUMPAD5 near, NUMPAD4 old scan, NUMPAD2 screen test, NUMPAD3 ViceTube + YouTube test, NUMPAD9 ViceTube + clip, NUMPAD8 phone app, NUMPAD7 phone drawing way, NUMPAD6 single ways, NUMPAD0 stop", (if load_catalog() then MODEL_COUNT else 0), default_rid))
     end
     local I = vise.input
     if I.just_pressed("NUMPAD1") then look() end

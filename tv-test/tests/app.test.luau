@@ -32,7 +32,7 @@ T.test("phone app searches, opens a video and casts it", function()
     T.press("RETURN") -- Cast to TV
     T.wait(500)
     -- no TV in front of us in this test: it says so instead of casting
-    T.logged("can't see a TV")
+    T.logged("can't find a TV")
     -- a topic chip runs a new search
     T.clear_events()
     T.press("UP")
