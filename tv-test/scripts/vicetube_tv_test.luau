@@ -1,11 +1,13 @@
--- ViceTube TV test (step 2 of the ViceTube plan).
+-- ViceTube TV test v0.3 (step 2 of the ViceTube plan).
 -- Finds TVs near you and tries to put a test picture on the TV's own screen.
 -- Everything it learns goes to vise.log, lines start with "[ViceTube]".
 --
 -- Keys (keyboard):
---   NUMPAD1  scan: find TVs and screens near you
+--   NUMPAD1  look: sit facing the TV, press it. Checks what is in the middle of your screen
+--   NUMPAD5  list objects near you that have a screen (if NUMPAD1 hit a wall)
+--   NUMPAD4  old scan: search the prop list for TVs near you
 --   NUMPAD2  test picture on YOUR screen (checks drawing works at all)
---   NUMPAD3  try the next way of drawing on the TV (1 of N), press again for the next
+--   NUMPAD3  try the next way of drawing on the found TV (1 of N), press again for the next
 --   NUMPAD0  stop all tests and clean up
 --
 -- Safe to delete at any time. It changes nothing saved in your game.
@@ -242,6 +244,157 @@ local function scan_tick()
 end
 
 ------------------------------------------------------------------------
+-- Look: one invisible line from the camera, straight ahead
+------------------------------------------------------------------------
+local LOOK_DISTANCE = 15.0
+
+local function rebuild_ways()
+    ways = {}
+    for _, sc in screens do
+        for label, id in sc.ids do
+            ways[#ways + 1] = { label = sc.name .. " " .. label, id = id, screen = sc }
+        end
+        if sc.entity then
+            ways[#ways + 1] = { label = sc.name .. " own render target", id = -1, screen = sc }
+        end
+    end
+end
+
+-- Logs an entity and, if its model has screens, adds it as a TV to try.
+local function check_entity(ent: string, why: string): boolean
+    local okm, model = call("ENTITY::GET_ENTITY_MODEL", "h->u64", ent)
+    local okt, etype = call("ENTITY::GET_ENTITY_TYPE", "h->i32", ent)
+    local m = okm and tostring(model) or "err"
+    local okn, n = false, 0
+    if okm then
+        okn, n = call("GRAPHICS::_GET_RENDERTARGET_NUM_OF_MODEL", "u64->u32", model)
+    end
+    local okc, x, y, z = call("ENTITY::GET_ENTITY_COORDS", "h,b->v3", ent, false)
+    log(string.format("%s: entity %s type %s model %s screens %s at %s", why, hex(ent),
+        okt and tostring(etype) or "err", m, okn and tostring(n) or "err",
+        okc and string.format("%.2f %.2f %.2f", x, y, z) or "?"))
+    if not (okn and type(n) == "number" and n > 0 and n <= 8) then
+        return false
+    end
+    for _, sc in screens do
+        if sc.entity == ent then return true end
+    end
+    describe_screen({ model = m, name = "model " .. m, rt_count = n, pin = nil, entity = ent,
+        x = okc and x or 0, y = okc and y or 0, z = okc and z or 0, ids = {} })
+    return true
+end
+
+local function look()
+    local okp, ped = call("PLAYER::PLAYER_PED_ID", "->h")
+    local okc, cx, cy, cz = call("CAMERA::GET_FINAL_RENDERED_CAM_COORD", "->v3")
+    local okr, pitch, _, heading = call("CAMERA::GET_FINAL_RENDERED_CAM_ROT", "i32->v3", 2)
+    if not (okp and okc and okr) then
+        say("can't read the camera")
+        return
+    end
+    if okp then
+        local okx, x, y, z = call("ENTITY::GET_ENTITY_COORDS", "h,b->v3", ped, true)
+        if okx then scan.px, scan.py, scan.pz = x, y, z end
+        local oki, interior = call("INTERIOR::GET_INTERIOR_FROM_ENTITY", "h->i32", ped)
+        log("interior id: " .. (oki and tostring(interior) or "err"))
+    end
+    -- radians; GTA style: heading 0 looks north (+y)
+    local dx = -math.sin(heading) * math.cos(pitch)
+    local dy = math.cos(heading) * math.cos(pitch)
+    local dz = math.sin(pitch)
+    local tx, ty, tz = cx + dx * LOOK_DISTANCE, cy + dy * LOOK_DISTANCE, cz + dz * LOOK_DISTANCE
+    log(string.format("look from %.2f %.2f %.2f, heading %.3f pitch %.3f", cx, cy, cz, heading, pitch))
+    local oks, probe = call("SHAPETEST::START_EXPENSIVE_SYNCHRONOUS_SHAPE_TEST_LOS_PROBE",
+        "v3,v3,i32,h,i32->i32", cx, cy, cz, tx, ty, tz, -1, ped, 7)
+    if not oks then
+        say("look failed: " .. tostring(probe))
+        return
+    end
+    local hit = buffer.create(16)
+    local endp = buffer.create(16)
+    local normal = buffer.create(16)
+    local ent = buffer.create(16)
+    local okr2, status = call("SHAPETEST::GET_SHAPE_TEST_RESULT", "i32,buf,buf,buf,buf,b->u32",
+        probe, hit, endp, normal, ent, false)
+    if not okr2 then
+        say("look result failed: " .. tostring(status))
+        return
+    end
+    local did_hit = buffer.readu32(hit, 0) ~= 0
+    local hx, hy, hz = buffer.readf32(endp, 0), buffer.readf32(endp, 4), buffer.readf32(endp, 8)
+    local nx, ny, nz = buffer.readf32(normal, 0), buffer.readf32(normal, 4), buffer.readf32(normal, 8)
+    local handle = buffer.readstring(ent, 0, 16)
+    log(string.format("look result: status %s hit %s at %.2f %.2f %.2f (%.1f m), facing %.2f %.2f %.2f, entity %s",
+        tostring(status), tostring(did_hit), hx, hy, hz,
+        math.sqrt((hx - cx) ^ 2 + (hy - cy) ^ 2 + (hz - cz) ^ 2), nx, ny, nz, hex(handle)))
+    if not did_hit then
+        say("the line hit nothing. Face the TV and press NUMPAD1 again")
+        return
+    end
+    if N.handle_valid(handle) then
+        local is_tv = check_entity(handle, "hit")
+        rebuild_ways()
+        if is_tv then
+            say(string.format("found a screen! %d ways to try: press NUMPAD3", #ways))
+        else
+            say("hit an object with no screen. Check vise.log, or press NUMPAD5")
+        end
+    else
+        say("hit part of the building, not an object. Press NUMPAD5 next")
+    end
+end
+
+------------------------------------------------------------------------
+-- Near: every object close to you (game item set)
+------------------------------------------------------------------------
+local NEAR_RADIUS = 8.0
+
+local function near()
+    local okp, ped = call("PLAYER::PLAYER_PED_ID", "->h")
+    if not okp then
+        say("can't find the player")
+        return
+    end
+    local okx, x, y, z = call("ENTITY::GET_ENTITY_COORDS", "h,b->v3", ped, true)
+    if not okx then
+        say("can't read your position")
+        return
+    end
+    scan.px, scan.py, scan.pz = x, y, z
+    local okc, set = call("ITEMSETS::CREATE_ITEMSET", "b->i32", true)
+    if not okc or type(set) ~= "number" then
+        say("near failed (item set): " .. tostring(set))
+        return
+    end
+    local found, with_screen = 0, 0
+    for _, kind in { 3, 0 } do
+        local okn, got = call("ENTITY::_GET_ENTITIES_NEAR_POINT", "v3,f32,i32,i32->i32", x, y, z, NEAR_RADIUS, set, kind)
+        local oks, size = call("ITEMSETS::GET_ITEMSET_SIZE", "i32->i32", set)
+        log(string.format("near (type %d): returned %s, set size %s", kind,
+            okn and tostring(got) or tostring(got), oks and tostring(size) or "err"))
+        if oks and type(size) == "number" and size > 0 then
+            for i = 0, math.min(size, 200) - 1 do
+                local oki, item = call("ITEMSETS::GET_INDEXED_ITEM_IN_ITEMSET", "i32,i32->i32", i, set)
+                if oki then
+                    local okt, itype = call("MISC::_GET_ITEM_TYPE", "i32->u32", item)
+                    local oko, obj = call("MISC::_GET_OBJECT_FROM_INDEXED_ITEM", "i32->h", item)
+                    if oko and N.handle_valid(obj) then
+                        found += 1
+                        if check_entity(obj, string.format("near #%d item type %s", i, okt and tostring(itype) or "?")) then
+                            with_screen += 1
+                        end
+                    end
+                end
+            end
+            break
+        end
+    end
+    call("ITEMSETS::DESTROY_ITEMSET", "i32->", set)
+    rebuild_ways()
+    say(string.format("near: %d objects, %d with a screen, %d ways to try (NUMPAD3)", found, with_screen, #ways))
+end
+
+------------------------------------------------------------------------
 -- Drawing
 ------------------------------------------------------------------------
 local function make_our_picture()
@@ -332,7 +485,7 @@ end
 
 local function next_way()
     if #ways == 0 then
-        say("scan first (NUMPAD1)")
+        say("nothing found yet: face the TV and press NUMPAD1")
         return
     end
     tv_way += 1
@@ -380,10 +533,12 @@ vise.on_tick(function()
         started = true
         local ok, r = call("HUD::GET_DEFAULT_SCRIPT_RENDERTARGET_RENDER_ID", "->i32")
         if ok and type(r) == "number" then default_rid = r end
-        log(string.format("loaded: %d models in list, default render id %d. NUMPAD1 scan, NUMPAD2 screen test, NUMPAD3 TV test, NUMPAD0 stop", MODEL_COUNT, default_rid))
+        log(string.format("loaded: %d models in list, default render id %d. NUMPAD1 look, NUMPAD5 near, NUMPAD4 old scan, NUMPAD2 screen test, NUMPAD3 TV test, NUMPAD0 stop", MODEL_COUNT, default_rid))
     end
     local I = vise.input
-    if I.just_pressed("NUMPAD1") and not scan.active then start_scan() end
+    if I.just_pressed("NUMPAD1") then look() end
+    if I.just_pressed("NUMPAD5") then near() end
+    if I.just_pressed("NUMPAD4") and not scan.active then start_scan() end
     if I.just_pressed("NUMPAD2") then
         screen_test = not screen_test
         logged_draw = false

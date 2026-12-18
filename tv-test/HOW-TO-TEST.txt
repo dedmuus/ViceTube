@@ -28,13 +28,18 @@ VISE loads it by itself.
 
 2. In the game
 --------------
-Go to your Y apartment and stand in front of the TV.
-Turn the TV on first, if you can.
+Go to your Y apartment. Sit on the couch.
+Turn the TV on. Point the camera at the
+middle of the TV screen.
 
-  NUMPAD 1   find the TV          (wait about 1 second)
-  NUMPAD 2   test picture on your screen (on / off)
+  NUMPAD 1   look: checks what is in the middle
+             of your screen (one quick check)
+  NUMPAD 5   list objects near you that have a
+             screen (only if NUMPAD 1 hit a wall)
   NUMPAD 3   try a way of drawing on the TV
              press again for the next way
+  NUMPAD 2   test picture on your screen (on / off)
+  NUMPAD 4   old scan (not needed)
   NUMPAD 0   stop and clean up
 
 Messages show at the bottom of the screen.
@@ -46,7 +51,7 @@ Write down which way number made colour bars
 
 3. Tell me
 ----------
-- What NUMPAD 2 showed (how many pictures)
+- What NUMPAD 1 said at the bottom of the screen
 - Which NUMPAD 3 way numbers changed the TV
 - Then I'll read vise.log myself (lines start with [ViceTube])
 
