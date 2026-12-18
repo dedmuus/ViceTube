@@ -1,4 +1,4 @@
--- ViceTube TV test v0.14 (step 2 of the ViceTube plan).
+-- ViceTube TV test v0.15 (step 2 of the ViceTube plan).
 -- Finds TVs near you and tries to put a test picture on the TV's own screen.
 -- Everything it learns goes to vise.log, lines start with "[ViceTube]".
 --
@@ -820,7 +820,7 @@ local function resume_binks()
 end
 
 -- The room: pause with the game, sound from the TV, brightness
-local room = { frame = -1, same = 0, paused = false, next_space = 0.0, bright = 0.6 }
+local room = { frame = -1, same = 0, paused = false, next_space = 0.0, bright = 0.35 }
 
 local function room_send_look()
     pcall(vise.events.emit, "vicetube.look", { bright = room.bright })
@@ -999,7 +999,7 @@ vise.on_tick(function(dt: number)
         started = true
         local ok, r = call("HUD::GET_DEFAULT_SCRIPT_RENDERTARGET_RENDER_ID", "->i32")
         if ok and type(r) == "number" then default_rid = r end
-        log(string.format("loaded v0.14: %d models in list, default render id %d. NUMPAD1 look, NUMPAD5 near, NUMPAD4 old scan, NUMPAD2 screen test, NUMPAD3 ViceTube + YouTube test, NUMPAD9 ViceTube + clip, NUMPAD7 auto TV test, NUMPAD6 single ways, NUMPAD0 stop", (if load_catalog() then MODEL_COUNT else 0), default_rid))
+        log(string.format("loaded v0.15: %d models in list, default render id %d. NUMPAD1 look, NUMPAD5 near, NUMPAD4 old scan, NUMPAD2 screen test, NUMPAD3 ViceTube + YouTube test, NUMPAD9 ViceTube + clip, NUMPAD7 auto TV test, NUMPAD6 single ways, NUMPAD0 stop", (if load_catalog() then MODEL_COUNT else 0), default_rid))
     end
     local I = vise.input
     if I.just_pressed("NUMPAD1") then look() end

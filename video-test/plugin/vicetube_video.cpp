@@ -53,7 +53,7 @@
 namespace {
 
 constexpr const char* kName = "vicetube-video";
-constexpr const char* kVersion = "0.3.0";
+constexpr const char* kVersion = "0.3.1";
 constexpr const char* kAuthor = "ViceTube";
 constexpr const char* kPicture = "vicetube_frame";
 constexpr uint32_t kMaxW = 1024;
@@ -114,8 +114,9 @@ struct State {
     bool sent_playing = false;
 
     std::atomic<bool> paused{false};
+    std::atomic<LONGLONG> last_tick{0}; // QPC of the last game tick (ticks stop in the pause menu)
     LARGE_INTEGER pause_t0{};
-    std::atomic<float> bright{0.6f};
+    std::atomic<float> bright{0.35f};
     std::atomic<float> sp_gain{1.0f}, sp_pan{0.0f}, sp_dull{0.0f};
 
     std::mutex msg_mu;
@@ -440,8 +441,14 @@ void audio_loop(WAVEFORMATEX* wfx)
         std::vector<float> echo(rate / 10 + 1, 0.0f);
         size_t ep = 0;
         bool was_paused = false;
+        LARGE_INTEGER qf;
+        QueryPerformanceFrequency(&qf);
         while (!g.stop) {
-            if (g.paused) {
+            LARGE_INTEGER qn;
+            QueryPerformanceCounter(&qn);
+            LONGLONG lt = g.last_tick;
+            bool no_ticks = lt != 0 && (qn.QuadPart - lt) * 1000 / qf.QuadPart > 150; // game paused
+            if (g.paused || no_ticks) {
                 if (started && !was_paused) client->Stop();
                 was_paused = true;
                 Sleep(10);
@@ -949,6 +956,19 @@ void VISE_CALL on_space(void*, vise_str_view_t, vise_str_view_t payload)
 
 void VISE_CALL on_tick(void*, double dt)
 {
+    // the game stops ticking in the pause menu: move the wall clock past the gap
+    {
+        LARGE_INTEGER qn, qf;
+        QueryPerformanceCounter(&qn);
+        QueryPerformanceFrequency(&qf);
+        LONGLONG lt = g.last_tick;
+        if (lt != 0 && (qn.QuadPart - lt) * 1000 / qf.QuadPart > 150) {
+            std::lock_guard<std::mutex> lk(g.vmu);
+            if (g.wall_started && !g.paused) g.wall0.QuadPart += qn.QuadPart - lt;
+            log(VISE_LOG_INFO, "vicetube-video: game was paused, video waited");
+        }
+        g.last_tick = qn.QuadPart;
+    }
     // send queued events (from the worker threads)
     std::vector<std::string> evs;
     {
