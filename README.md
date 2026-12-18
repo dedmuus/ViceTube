@@ -1,17 +1,31 @@
-# ViceTube
+# 📺 ViceTube
 
-A YouTube app for the GTA VI phone that casts videos to apartment TVs.
-Built on [VISE](https://github.com/letilav0/VISE) 0.8.0.
+Watch YouTube inside GTA VI.
 
-> 🚧 Early work. Nothing to play with yet.
+> 🚧 **Work in progress.**
+> Not ready to play yet. Things will change.
 
-## 📺 Step 1: TV test
+## 🎯 The idea
 
-`tv-test/` is a small Luau script.
-It finds TVs near you and tries to draw a test picture on the TV's screen.
-See `tv-test/HOW-TO-TEST.txt`.
+- 📱 A **ViceTube** app on your in-game phone.
+- 🔎 Search and pick a video, like mobile YouTube.
+- 🛋️ Sit on your couch and **cast** it to your apartment TV.
+- 🔊 Sound comes from the TV.
+
+## 🛠️ Status
+
+| Part | State |
+| --- | --- |
+| TV test (draw on the TV screen) | 🧪 Testing |
+| Phone app | ⏳ Not started |
+| Search and play | ⏳ Not started |
+| Cast to TV | ⏳ Not started |
+
+## 🧩 Needs
+
+- GTA VI with [VISE](https://github.com/letilav0/VISE) 0.8.0 or newer
 
 ## 🔒 Privacy
 
-- No accounts, cookies or settings are ever stored in this repo.
-- Sign-in (later) reads cookies from your own browser on your own PC.
+- No accounts, cookies or settings are stored in this repo.
+- Sign-in (later) stays on your own PC.
