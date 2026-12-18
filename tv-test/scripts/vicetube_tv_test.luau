@@ -1,4 +1,4 @@
--- ViceTube TV test v0.19 (step 2 of the ViceTube plan).
+-- ViceTube TV test v0.21 (step 2 of the ViceTube plan).
 -- Finds TVs near you and tries to put a test picture on the TV's own screen.
 -- Everything it learns goes to vise.log, lines start with "[ViceTube]".
 --
@@ -885,6 +885,9 @@ end
 
 local TEST_URL = "https://www.youtube.com/watch?v=aqz-KE-bpKQ" -- Big Buck Bunny (Blender, free film)
 
+-- set by the phone app: called when the TV gets a screen id (the game can hand out the same one twice)
+local glass_clash: ((id: number) -> ())? = nil
+
 local function chan_on(src: any)
     local ent = show_ent()
     if ent == nil then
@@ -904,6 +907,7 @@ local function chan_on(src: any)
             return
         end
         chan.rt = id
+        if glass_clash ~= nil then glass_clash(id) end
     end
     local oku, r = call("GRAPHICS::_UPDATE_RENDER_TARGET_ON_ENTITY", "h,i32,i32->i32", ent, 0, chan.rt)
     log("channel: bind to TV: " .. (oku and tostring(r) or "err"))
@@ -1158,6 +1162,20 @@ local function app_open(via_tile: boolean)
         end
         log("app: VISE pad: backend " .. q(vise.input.pad_backend) .. ", type " .. q(vise.input.pad_type)
             .. ", connected " .. q(vise.input.pad_connected))
+    end
+    if not app.said["homeapps"] then
+        -- which stock apps sit under ours (to pick a harmless one to borrow next)
+        local ok, rows = pcall(vise.gameui.phone.home_apps)
+        if ok and type(rows) == "table" then
+            app.said["homeapps"] = true
+            for _, r in ipairs(rows) do
+                log(string.format("app: phone tile slot %s id %s tile %s label 0x%08X %s%s%s", tostring(r.slot), tostring(r.id),
+                    tostring(r.tile_id), tonumber(r.label_hash) or 0, tostring(r.display_name or "?"),
+                    if r.custom then " (mod)" else "", if r.locked then " (locked)" else ""))
+            end
+        else
+            log("app: phone tiles unreadable: " .. tostring(rows))
+        end
     end
     log("app: opened" .. (if via_tile then " from the phone" else " with NUMPAD8"))
 end
@@ -1497,10 +1515,16 @@ local function glass_ready(dt: number): boolean
     local phone = glass.phone :: string
     if glass.mode == "own" then
         if glass.own == 0 then
-            local ok, id = call("GRAPHICS::_ALLOCATE_RENDER_TARGET", "i32,i32,i32,b->i32", 512, 512, 0x1C, false)
-            if ok and type(id) == "number" and id > 0 then
+            local ok, id = call("GRAPHICS::_ALLOCATE_RENDER_TARGET", "i32,i32,i32,b->i32", 432, 768, 0x1C, false)
+            if ok and type(id) == "number" and id > 0 and chan.rt ~= 0 and id == chan.rt then
+                -- the TV already has this screen: drawing the app there would show it on the TV
+                log("app: the phone got the TV's screen id " .. id .. ", drawing into the phone's own screen instead")
+                glass.mode = "phone"
+                glass.rid = 0
+                return false
+            elseif ok and type(id) == "number" and id > 0 then
                 glass.own = id
-                log("app: own phone screen " .. id)
+                log("app: own phone screen " .. id .. " (TV screen " .. chan.rt .. ")")
             else
                 glass_say("alloc", "app: could not make a phone screen")
                 return false
@@ -1532,6 +1556,16 @@ local function glass_close()
     glass_unbind()
     glass.phone = nil
     glass.rid = 0
+end
+
+glass_clash = function(id: number)
+    if glass.own ~= 0 and glass.own == id then
+        log("app: the TV got the phone's screen id " .. id .. ", the phone now draws into its own screen")
+        glass_unbind()
+        glass.own = 0
+        glass.mode = "phone"
+        glass.rid = 0
+    end
 end
 
 -- Thumbnails as game pictures (at most 12 held; the game holds 32 sets in all)
@@ -1820,7 +1854,7 @@ vise.on_tick(function(dt: number)
         started = true
         local ok, r = call("HUD::GET_DEFAULT_SCRIPT_RENDERTARGET_RENDER_ID", "->i32")
         if ok and type(r) == "number" then default_rid = r end
-        log(string.format("loaded v0.19: %d models in list, default render id %d. NUMPAD1 look, NUMPAD5 near, NUMPAD4 old scan, NUMPAD2 screen test, NUMPAD3 ViceTube + YouTube test, NUMPAD9 ViceTube + clip, NUMPAD8 phone app, NUMPAD7 phone drawing way, NUMPAD6 single ways, NUMPAD0 stop", (if load_catalog() then MODEL_COUNT else 0), default_rid))
+        log(string.format("loaded v0.21: %d models in list, default render id %d. NUMPAD1 look, NUMPAD5 near, NUMPAD4 old scan, NUMPAD2 screen test, NUMPAD3 ViceTube + YouTube test, NUMPAD9 ViceTube + clip, NUMPAD8 phone app, NUMPAD7 phone drawing way, NUMPAD6 single ways, NUMPAD0 stop", (if load_catalog() then MODEL_COUNT else 0), default_rid))
     end
     local I = vise.input
     if I.just_pressed("NUMPAD1") then look() end
