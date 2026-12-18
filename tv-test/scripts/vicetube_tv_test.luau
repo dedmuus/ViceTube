@@ -1,4 +1,4 @@
--- ViceTube TV test v0.11 (step 2 of the ViceTube plan).
+-- ViceTube TV test v0.12 (step 2 of the ViceTube plan).
 -- Finds TVs near you and tries to put a test picture on the TV's own screen.
 -- Everything it learns goes to vise.log, lines start with "[ViceTube]".
 --
@@ -129,6 +129,10 @@ local CARD_NAME = "vicetube_card"
 local CARD_W, CARD_H = 320, 180
 local card_buf: buffer? = nil
 local paused_binks: { number } = {}
+-- Video from the vicetube-video plugin: it uploads each frame as the picture "vicetube_frame".
+local FRAME_NAME = "vicetube_frame"
+local FRAME_KEY = vise.mm3_64(FRAME_NAME)
+local video = { state = "none", why = "" }
 local card_row = 0
 local chan = { on = false, rt = 0, card = nil :: string?, tv = nil :: string?, free_at = 0.0, logged = false }
 
@@ -839,6 +843,9 @@ local function chan_on()
     chan.tv = ent
     chan.on = true
     pause_binks()
+    video.state = "asked"
+    local oke, err = pcall(vise.events.emit, "vicetube.play", { file = "clip.mp4" })
+    log("channel: asked the video plugin to play: " .. (oke and "ok" or tostring(err)))
     chan.free_at = 0
     chan.logged = false
     say("ViceTube channel ON. NUMPAD3 again = normal TV")
@@ -855,6 +862,8 @@ local function chan_off(free: boolean)
     chan.on = false
     chan.tv = nil
     resume_binks()
+    pcall(vise.events.emit, "vicetube.stop", nil)
+    video.state = "none"
     if chan.rt ~= 0 then
         chan.free_at = clock_ms + 1000 -- free our screen a second later, once the TV let go of it
     end
@@ -871,14 +880,37 @@ local function chan_tick()
     local key = chan.card :: string
     call("GRAPHICS::SET_SCRIPT_GFX_DRAW_ORDER", "i32->", 4)
     call("HUD::SET_TEXT_RENDER_ID", "i32->", chan.rt)
-    call(SCRIPT_SPRITE, SCRIPT_SPRITE_SIG, key, vise.joaat(CARD_NAME), 0.5, 0.5, 1.0, 1.0, 0.0,
-        255, 255, 255, 255, 0.0, 0.0, 1.0, 1.0)
+    if video.state == "playing" then
+        call(SCRIPT_SPRITE, SCRIPT_SPRITE_SIG, FRAME_KEY, vise.joaat(FRAME_NAME), 0.5, 0.5, 1.0, 1.0, 0.0,
+            255, 255, 255, 255, 0.0, 0.0, 1.0, 1.0)
+    else
+        call(SCRIPT_SPRITE, SCRIPT_SPRITE_SIG, key, vise.joaat(CARD_NAME), 0.5, 0.5, 1.0, 1.0, 0.0,
+            255, 255, 255, 255, 0.0, 0.0, 1.0, 1.0)
+    end
     call("HUD::SET_TEXT_RENDER_ID", "i32->", default_rid)
     if not chan.logged then
         chan.logged = true
         log("channel: drawing the ViceTube card on screen " .. chan.rt)
     end
 end
+
+pcall(vise.events.on, "vicetube.video", function(payload: any)
+    local st, why = "?", ""
+    if type(payload) == "table" then
+        st = tostring(payload.state)
+        why = if payload.why then tostring(payload.why) else ""
+    elseif type(payload) == "string" then
+        st = string.match(payload, '"state":"(%w+)"') or "?"
+        why = string.match(payload, '"why":"([^"]*)"') or ""
+    end
+    if chan.on or st ~= "playing" then
+        video.state = if st == "playing" and chan.on then "playing" else video.state
+    end
+    log("video plugin says: " .. st .. (if why ~= "" then " (" .. why .. ")" else ""))
+    if st == "error" then
+        say("video problem: " .. why)
+    end
+end)
 
 ------------------------------------------------------------------------
 -- Tick
@@ -892,7 +924,7 @@ vise.on_tick(function(dt: number)
         started = true
         local ok, r = call("HUD::GET_DEFAULT_SCRIPT_RENDERTARGET_RENDER_ID", "->i32")
         if ok and type(r) == "number" then default_rid = r end
-        log(string.format("loaded v0.11: %d models in list, default render id %d. NUMPAD1 look, NUMPAD5 near, NUMPAD4 old scan, NUMPAD2 screen test, NUMPAD3 ViceTube channel on/off, NUMPAD7 auto TV test, NUMPAD6 single ways, NUMPAD0 stop", (if load_catalog() then MODEL_COUNT else 0), default_rid))
+        log(string.format("loaded v0.12: %d models in list, default render id %d. NUMPAD1 look, NUMPAD5 near, NUMPAD4 old scan, NUMPAD2 screen test, NUMPAD3 ViceTube channel on/off, NUMPAD7 auto TV test, NUMPAD6 single ways, NUMPAD0 stop", (if load_catalog() then MODEL_COUNT else 0), default_rid))
     end
     local I = vise.input
     if I.just_pressed("NUMPAD1") then look() end
