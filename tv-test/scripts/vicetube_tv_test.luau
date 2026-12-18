@@ -69,13 +69,22 @@ end
 ------------------------------------------------------------------------
 -- Model list (VISE menu's prop catalog, 4774 models)
 ------------------------------------------------------------------------
-local HASHES: string = require("vicetube_props_hash")
-local NAME_TEXT: string = require("vicetube_props_name")
+-- Loaded only for the old scan (NUMPAD4), so the look test works without the lib files.
+local HASHES: string = ""
 local NAMES: { string } = {}
-for line in string.gmatch(NAME_TEXT, "[^\n]+") do
-    NAMES[#NAMES + 1] = line
+local MODEL_COUNT = 0
+local function load_catalog(): boolean
+    if MODEL_COUNT > 0 then return true end
+    local okh, h = pcall(require, "vicetube_props_hash")
+    local okn, names = pcall(require, "vicetube_props_name")
+    if not (okh and okn) then return false end
+    HASHES = h
+    for line in string.gmatch(names, "[^\n]+") do
+        NAMES[#NAMES + 1] = line
+    end
+    MODEL_COUNT = math.floor(#HASHES / 16)
+    return true
 end
-local MODEL_COUNT = math.floor(#HASHES / 16)
 
 local function model_hash(i: number): string
     return "0x" .. string.sub(HASHES, (i - 1) * 16 + 1, i * 16)
@@ -110,6 +119,10 @@ local our_pic: string? = nil
 -- Scan
 ------------------------------------------------------------------------
 local function start_scan()
+    if not load_catalog() then
+        say("old scan needs the lib files (not needed for NUMPAD1)")
+        return
+    end
     local ok, ped = call("PLAYER::PLAYER_PED_ID", "->h")
     if not ok or not N.handle_valid(ped) then
         say("can't find the player")
@@ -533,7 +546,7 @@ vise.on_tick(function()
         started = true
         local ok, r = call("HUD::GET_DEFAULT_SCRIPT_RENDERTARGET_RENDER_ID", "->i32")
         if ok and type(r) == "number" then default_rid = r end
-        log(string.format("loaded: %d models in list, default render id %d. NUMPAD1 look, NUMPAD5 near, NUMPAD4 old scan, NUMPAD2 screen test, NUMPAD3 TV test, NUMPAD0 stop", MODEL_COUNT, default_rid))
+        log(string.format("loaded v0.3: %d models in list, default render id %d. NUMPAD1 look, NUMPAD5 near, NUMPAD4 old scan, NUMPAD2 screen test, NUMPAD3 TV test, NUMPAD0 stop", (if load_catalog() then MODEL_COUNT else 0), default_rid))
     end
     local I = vise.input
     if I.just_pressed("NUMPAD1") then look() end

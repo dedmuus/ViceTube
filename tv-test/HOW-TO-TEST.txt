@@ -22,6 +22,9 @@ Copy these 3 files into your VODKA scripts folder
   scripts\lib\vicetube_props_name.luau
       -> go in    VODKA\scripts\lib\
 
+The 2 lib files are only needed for the
+old scan (NUMPAD 4). NUMPAD 1 works without them.
+
 You can do this while the game is running.
 VISE loads it by itself.
 
