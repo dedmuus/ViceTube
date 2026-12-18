@@ -1,4 +1,4 @@
--- ViceTube TV test v0.24 (step 2 of the ViceTube plan).
+-- ViceTube TV test v0.25 (step 2 of the ViceTube plan).
 -- Finds TVs near you and tries to put a test picture on the TV's own screen.
 -- Everything it learns goes to vise.log, lines start with "[ViceTube]".
 --
@@ -300,6 +300,16 @@ local LOOK_DISTANCE = 15.0
 -- look finds is added, so it is found by itself next time.
 local KNOWN_TVS: { string } = { "0x2EDB4C399C8BFAD6", "0xD7D2BDD6378113FE" }
 local TV_FIND_RADIUS = 20.0
+-- where TVs were found (game coordinates); each TV the look finds is added
+local TV_SPOTS: { { number } } = { { 2011.50, 1598.52, 25.28 }, { 2002.30, 1594.78, 26.23 } }
+
+local function remember_tv_spot(x: number, y: number, z: number)
+    for _, p in ipairs(TV_SPOTS) do
+        if math.abs(p[1] - x) < 0.5 and math.abs(p[2] - y) < 0.5 and math.abs(p[3] - z) < 0.5 then return end
+    end
+    table.insert(TV_SPOTS, { x, y, z })
+    log(string.format("remembered a TV at %.2f %.2f %.2f", x, y, z))
+end
 
 local function remember_tv_model(m: string)
     if string.sub(m, 1, 2) ~= "0x" then return end
@@ -326,6 +336,7 @@ local function check_entity(ent: string, why: string): boolean
         return false
     end
     remember_tv_model(m)
+    if okc then remember_tv_spot(x, y, z) end
     for _, sc in screens do
         if sc.entity == ent then return true end
     end
@@ -927,13 +938,15 @@ local TEST_URL = "https://www.youtube.com/watch?v=aqz-KE-bpKQ" -- Big Buck Bunny
 -- ways to ask for a screen and keep the first one that is different.
 local ALLOC_TRIES = {
     { 512, 512, 0x1C, true }, { 432, 768, 0x1C, true }, { 256, 256, 0x1C, false },
-    { 1024, 512, 0x1C, false }, { 512, 1024, 0x1C, true },
+    { 1024, 512, 0x1C, false }, { 512, 1024, 0x1C, true }, { 256, 512, 0x1C, true },
+    { 128, 128, 0x1C, false }, { 640, 360, 0x1C, false },
 }
 local function second_screen(other: number, who: string): number
     for i, a in ipairs(ALLOC_TRIES) do
         local ok, id = call("GRAPHICS::_ALLOCATE_RENDER_TARGET", "i32,i32,i32,b->i32", a[1], a[2], a[3], a[4])
         log(string.format("%s: screen try %d (%dx%d, %s): %s", who, i, a[1], a[2], tostring(a[4]), tostring(ok and id)))
-        if ok and type(id) == "number" and id > 0 and id ~= other then return id end
+        -- 35 is the id the phone and TVs already draw their own pictures with: not a new screen
+        if ok and type(id) == "number" and id > 0 and id ~= other and id ~= 35 then return id end
     end
     return 0
 end
@@ -941,6 +954,19 @@ end
 local glass_own: () -> number = function() return 0 end
 -- set by the phone app: called when the TV gets a screen id (the game can hand out the same one twice)
 local glass_clash: ((id: number) -> ())? = nil
+
+-- One line test from a to b; the object it hits (or nil).
+local function probe_entity(ax: number, ay: number, az: number, bx: number, by: number, bz: number): string?
+    local okp, ped = call("PLAYER::PLAYER_PED_ID", "->h")
+    local oks, probe = call("SHAPETEST::START_EXPENSIVE_SYNCHRONOUS_SHAPE_TEST_LOS_PROBE",
+        "v3,v3,i32,h,i32->i32", ax, ay, az, bx, by, bz, -1, if okp then ped else nil, 7)
+    if not oks then return nil end
+    local hit, endp, normal, ent = buffer.create(16), buffer.create(16), buffer.create(16), buffer.create(16)
+    local okr = call("SHAPETEST::GET_SHAPE_TEST_RESULT", "i32,buf,buf,buf,buf,b->u32", probe, hit, endp, normal, ent, false)
+    if not okr or buffer.readu32(hit, 0) == 0 then return nil end
+    local h = buffer.readstring(ent, 0, 16)
+    return if N.handle_valid(h) then h else nil
+end
 
 -- Finds the TV without having to face it: the nearest screen of a known TV
 -- model in the same room (interior) as you, within 12 m.
@@ -955,6 +981,24 @@ local function find_tv(): (string?, { string })
     for _, m in ipairs(KNOWN_TVS) do
         local oko, obj = call("OBJECT::GET_CLOSEST_OBJECT_OF_TYPE", "v3,f32,u64,b,b->h", px, py, pz, TV_FIND_RADIUS, m, false, false)
         if oko and N.handle_valid(obj) then check_entity(obj, "nearby TV") end
+    end
+    -- known TV spots: short lines aimed at the spot from around it (no need to face it)
+    for _, sp in ipairs(TV_SPOTS) do
+        local d = math.sqrt((sp[1] - px) ^ 2 + (sp[2] - py) ^ 2 + (sp[3] - pz) ^ 2)
+        if d < TV_FIND_RADIUS then
+            local have = false
+            for _, sc in screens do
+                if sc.entity and N.handle_valid(sc.entity) and math.abs(sc.x - sp[1]) < 0.5 and math.abs(sc.y - sp[2]) < 0.5 then
+                    have = true
+                end
+            end
+            for k = 0, 7 do
+                if have then break end
+                local a = k * math.pi / 4
+                local e = probe_entity(sp[1] + math.cos(a) * 0.9, sp[2] + math.sin(a) * 0.9, sp[3], sp[1], sp[2], sp[3])
+                if e ~= nil and check_entity(e, "TV spot") then have = true end
+            end
+        end
     end
     -- apartments can have two TVs (bedroom + living room): the one in your room wins, then the nearest
     local okk, my_key = call("INTERIOR::GET_ROOM_KEY_FROM_ENTITY", "h->u32", ped)
@@ -1610,6 +1654,12 @@ end
 
 -- Finds the phone and the render id to draw into. Returns false while not ready.
 local function glass_ready(dt: number): boolean
+    if glass.shared and chan.on then
+        -- one screen only and the TV has it: the phone shows its own picture while casting
+        glass_unbind()
+        glass_say("shared", "app: the TV has the only screen, the phone shows its own while casting")
+        return false
+    end
     glass.find_wait -= dt
     if glass.phone == nil or glass.find_wait <= 0 then
         glass.find_wait = 1.0
@@ -1979,7 +2029,7 @@ vise.on_tick(function(dt: number)
         started = true
         local ok, r = call("HUD::GET_DEFAULT_SCRIPT_RENDERTARGET_RENDER_ID", "->i32")
         if ok and type(r) == "number" then default_rid = r end
-        log(string.format("loaded v0.24: %d models in list, default render id %d. NUMPAD1 look, NUMPAD5 near, NUMPAD4 old scan, NUMPAD2 screen test, NUMPAD3 ViceTube + YouTube test, NUMPAD9 ViceTube + clip, NUMPAD8 phone app, NUMPAD7 phone drawing way, NUMPAD6 single ways, NUMPAD0 stop", (if load_catalog() then MODEL_COUNT else 0), default_rid))
+        log(string.format("loaded v0.25: %d models in list, default render id %d. NUMPAD1 look, NUMPAD5 near, NUMPAD4 old scan, NUMPAD2 screen test, NUMPAD3 ViceTube + YouTube test, NUMPAD9 ViceTube + clip, NUMPAD8 phone app, NUMPAD7 phone drawing way, NUMPAD6 single ways, NUMPAD0 stop", (if load_catalog() then MODEL_COUNT else 0), default_rid))
     end
     local I = vise.input
     if I.just_pressed("NUMPAD1") then look() end
