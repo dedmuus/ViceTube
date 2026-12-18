@@ -35,9 +35,16 @@ Go to your Y apartment. Sit on the couch.
 Turn the TV on. Point the camera at the
 middle of the TV screen.
 
-  NUMPAD 3   ViceTube channel on / off.
+  NUMPAD 3   ViceTube channel on / off,
+             plays a YouTube test video with sound.
              Face the TV first (TV on).
              It finds the TV by itself.
+  NUMPAD 9   same, but plays the test clip
+             (beeps once a second).
+
+  YouTube needs the helper plugin:
+  plugins\vicetube-video.asi, plus yt-dlp.exe
+  and deno.exe in plugins\vicetube\
   NUMPAD 0   stop and clean up
 
   Older test keys (not needed):

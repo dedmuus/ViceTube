@@ -1,4 +1,4 @@
--- ViceTube TV test v0.12 (step 2 of the ViceTube plan).
+-- ViceTube TV test v0.13 (step 2 of the ViceTube plan).
 -- Finds TVs near you and tries to put a test picture on the TV's own screen.
 -- Everything it learns goes to vise.log, lines start with "[ViceTube]".
 --
@@ -7,7 +7,8 @@
 --   NUMPAD5  list objects near you that have a screen (if NUMPAD1 hit a wall)
 --   NUMPAD4  old scan: search the prop list for TVs near you
 --   NUMPAD2  test picture on YOUR screen (checks drawing works at all)
---   NUMPAD3  ViceTube channel on/off (finds the TV in front of you)
+--   NUMPAD3  ViceTube channel on/off + plays a test YouTube video with sound
+--   NUMPAD9  ViceTube channel on/off + plays the test clip (clip.mp4, no sound)
 --   NUMPAD7  auto test: 8 tries on the found TV, 4 s each (press again to stop)
 --   NUMPAD6  single ways, one per press
 --   NUMPAD0  stop all tests and clean up
@@ -818,7 +819,9 @@ local function resume_binks()
     paused_binks = {}
 end
 
-local function chan_on()
+local TEST_URL = "https://www.youtube.com/watch?v=aqz-KE-bpKQ" -- Big Buck Bunny (Blender, free film)
+
+local function chan_on(src: any)
     local ent = show_ent()
     if ent == nil then
         look() -- find the TV in front of you first
@@ -844,7 +847,7 @@ local function chan_on()
     chan.on = true
     pause_binks()
     video.state = "asked"
-    local oke, err = pcall(vise.events.emit, "vicetube.play", { file = "clip.mp4" })
+    local oke, err = pcall(vise.events.emit, "vicetube.play", src)
     log("channel: asked the video plugin to play: " .. (oke and "ok" or tostring(err)))
     chan.free_at = 0
     chan.logged = false
@@ -903,12 +906,20 @@ pcall(vise.events.on, "vicetube.video", function(payload: any)
         st = string.match(payload, '"state":"(%w+)"') or "?"
         why = string.match(payload, '"why":"([^"]*)"') or ""
     end
-    if chan.on or st ~= "playing" then
-        video.state = if st == "playing" and chan.on then "playing" else video.state
+    if st == "playing" then
+        if chan.on then video.state = "playing" end
+    elseif st == "ended" or st == "error" or st == "stopped" then
+        video.state = "none"
     end
     log("video plugin says: " .. st .. (if why ~= "" then " (" .. why .. ")" else ""))
     if st == "error" then
         say("video problem: " .. why)
+    elseif st == "loading" and chan.on then
+        say("ViceTube: loading the video...")
+    elseif st == "playing" and chan.on then
+        say("ViceTube: playing")
+    elseif st == "ended" and chan.on then
+        say("ViceTube: video ended")
     end
 end)
 
@@ -924,7 +935,7 @@ vise.on_tick(function(dt: number)
         started = true
         local ok, r = call("HUD::GET_DEFAULT_SCRIPT_RENDERTARGET_RENDER_ID", "->i32")
         if ok and type(r) == "number" then default_rid = r end
-        log(string.format("loaded v0.12: %d models in list, default render id %d. NUMPAD1 look, NUMPAD5 near, NUMPAD4 old scan, NUMPAD2 screen test, NUMPAD3 ViceTube channel on/off, NUMPAD7 auto TV test, NUMPAD6 single ways, NUMPAD0 stop", (if load_catalog() then MODEL_COUNT else 0), default_rid))
+        log(string.format("loaded v0.13: %d models in list, default render id %d. NUMPAD1 look, NUMPAD5 near, NUMPAD4 old scan, NUMPAD2 screen test, NUMPAD3 ViceTube + YouTube test, NUMPAD9 ViceTube + clip, NUMPAD7 auto TV test, NUMPAD6 single ways, NUMPAD0 stop", (if load_catalog() then MODEL_COUNT else 0), default_rid))
     end
     local I = vise.input
     if I.just_pressed("NUMPAD1") then look() end
@@ -936,7 +947,8 @@ vise.on_tick(function(dt: number)
         if screen_test then make_our_picture() end
         say(screen_test and "screen test ON: you should see 1 to 3 pictures in the middle" or "screen test off")
     end
-    if I.just_pressed("NUMPAD3") then if chan.on then chan_off(false); say("normal TV") else chan_on() end end
+    if I.just_pressed("NUMPAD3") then if chan.on then chan_off(false); say("normal TV") else chan_on({ url = TEST_URL }) end end
+    if I.just_pressed("NUMPAD9") then if chan.on then chan_off(false); say("normal TV") else chan_on({ file = "clip.mp4" }) end end
     if I.just_pressed("NUMPAD7") then if show.on then show_end() else show_start() end end
     if I.just_pressed("NUMPAD6") then next_way() end
     if I.just_pressed("NUMPAD0") then stop_all() end

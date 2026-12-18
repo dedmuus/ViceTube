@@ -1,18 +1,23 @@
-// ViceTube video test plugin (VISE native plugin, .asi).
+// ViceTube video plugin (VISE native plugin, .asi).
 //
-// Plays a video file into a game picture named "vicetube_frame", so a Luau
-// script can draw it on the TV (picture key = mm3_64("vicetube_frame"),
-// texture = joaat("vicetube_frame")).
+// Plays a YouTube video (or a test file) with sound. The picture goes into a
+// game picture named "vicetube_frame", so a Luau script can draw it on the TV
+// (picture key = mm3_64("vicetube_frame"), texture = joaat("vicetube_frame")).
+// The sound plays through Windows (WASAPI, shared mode).
 //
 // Events (from the Luau script, vise.events.emit):
-//   vicetube.play   payload: {"file":"clip.mp4"}  (a file in plugins\vicetube\)
+//   vicetube.play   payload: {"url":"https://www.youtube.com/watch?v=..."}
+//                        or  {"file":"clip.mp4"}  (a file in plugins\vicetube\)
 //   vicetube.stop
 // Events it sends:
-//   vicetube.video  payload: {"state":"playing"|"stopped"|"error","w":..,"h":..,"why":".."}
+//   vicetube.video  payload: {"state":"loading"|"playing"|"ended"|"stopped"|"error", "w":..,"h":..,"why":".."}
 //
-// Decoding uses Windows Media Foundation (part of Windows), on its own thread.
-// The newest frame is uploaded on the script tick (picture_rgba wants the
-// script thread), at most 30 times a second.
+// YouTube links are turned into a direct video link by yt-dlp.exe (with
+// deno.exe next to it), both in plugins\vicetube\. If Windows can't stream
+// that link, yt-dlp downloads the video to %LOCALAPPDATA%\ViceTube\ first.
+// Decoding uses Windows Media Foundation (part of Windows).
+//
+// Privacy: the direct video link is never logged (it holds the PC's address).
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -20,10 +25,16 @@
 #include <mfidl.h>
 #include <mfreadwrite.h>
 #include <mferror.h>
+#include <mmdeviceapi.h>
+#include <audioclient.h>
+#include <audiopolicy.h>
+#include <shlobj.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -35,18 +46,22 @@
 namespace {
 
 constexpr const char* kName = "vicetube-video";
-constexpr const char* kVersion = "0.1.0";
+constexpr const char* kVersion = "0.2.0";
 constexpr const char* kAuthor = "ViceTube";
 constexpr const char* kPicture = "vicetube_frame";
-constexpr uint32_t kMaxW = 640;
-constexpr uint32_t kMaxH = 360;
+constexpr uint32_t kMaxW = 1024;
+constexpr uint32_t kMaxH = 576;
+constexpr size_t kMaxFrames = 45;       // video frames decoded ahead (~1.5 s)
+constexpr double kAudioAhead = 2.0;     // seconds of sound decoded ahead (normal)
+constexpr double kAudioHardCap = 12.0;  // never more than this
+constexpr float kVolume = 0.8f;
 
 vise_str_view_t view(const char* s) { return vise_str_view_t{s, std::strlen(s)}; }
 
-struct Frame {
+struct VFrame {
     std::vector<uint8_t> rgba;
     uint32_t w = 0, h = 0;
-    uint64_t seq = 0;
+    LONGLONG ts = 0; // 100 ns
 };
 
 struct State {
@@ -57,15 +72,38 @@ struct State {
     vise_gameui_api_v1 ui{};
     bool ui_ok = false;
 
-    std::mutex mu;
-    Frame latest;          // written by the decoder, read on the tick
-    uint64_t uploaded = 0; // seq last uploaded
-    double since_upload = 1.0;
+    std::wstring folder; // plugins\vicetube\ (with trailing slash)
+    std::wstring data;   // %LOCALAPPDATA%\ViceTube\ (with trailing slash)
 
     std::thread worker;
+    std::thread audio;
     std::atomic<bool> stop{false};
-    std::atomic<bool> playing{false};
-    std::wstring folder; // plugins\vicetube\ (with trailing slash)
+    std::atomic<bool> active{false};    // a video is loading or playing
+    std::atomic<bool> decoding{false};  // decoder has a source open
+    std::atomic<bool> eof{false};       // decoder reached the end
+    std::atomic<bool> audio_done{false};
+
+    // video frames waiting to be shown (decoder -> tick)
+    std::mutex vmu;
+    std::deque<VFrame> vq;
+    uint32_t vw = 0, vh = 0;
+
+    // sound waiting to be played (decoder -> audio thread)
+    std::mutex amu;
+    std::deque<float> aq;
+    uint32_t arate = 0, ach = 0;
+    std::atomic<bool> has_audio{false};
+    std::atomic<bool> audio_ok{false};      // WASAPI running
+    std::atomic<LONGLONG> audio_clock{-1};  // 100 ns, -1 = not started
+    LONGLONG audio_first = -1;
+
+    // clock without sound
+    LARGE_INTEGER qpf{}, wall0{};
+    LONGLONG wall_first = -1;
+    bool wall_started = false;
+
+    double since_upload = 1.0;
+    bool sent_playing = false;
 
     std::mutex msg_mu;
     std::vector<std::string> pending_events; // sent on the next tick
@@ -84,6 +122,22 @@ void queue_event(const std::string& json)
     g.pending_events.push_back(json);
 }
 
+std::string json_escape(const std::string& s)
+{
+    std::string o;
+    for (char c : s) {
+        if (c == '"' || c == '\\') { o += '\\'; o += c; }
+        else if ((unsigned char)c < 0x20) o += ' ';
+        else o += c;
+    }
+    return o;
+}
+
+void queue_error(const std::string& why)
+{
+    queue_event("{\"state\":\"error\",\"why\":\"" + json_escape(why) + "\"}");
+}
+
 std::wstring widen(const std::string& s)
 {
     if (s.empty()) return {};
@@ -93,7 +147,7 @@ std::wstring widen(const std::string& s)
     return w;
 }
 
-std::string narrow(const std::wstring& w)
+[[maybe_unused]] std::string narrow(const std::wstring& w)
 {
     if (w.empty()) return {};
     int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), nullptr, 0, nullptr, nullptr);
@@ -102,153 +156,480 @@ std::string narrow(const std::wstring& w)
     return s;
 }
 
-// Tiny reader for {"file":"..."}: only a plain file name is accepted.
-std::string json_file(const std::string& j)
+// Tiny reader for {"key":"value"} (handles \" \\ \/ escapes).
+std::string json_str(const std::string& j, const char* key)
 {
-    auto k = j.find("\"file\"");
-    if (k == std::string::npos) return {};
-    auto q1 = j.find('"', j.find(':', k) + 1);
-    if (q1 == std::string::npos) return {};
-    auto q2 = j.find('"', q1 + 1);
-    if (q2 == std::string::npos) return {};
-    std::string f = j.substr(q1 + 1, q2 - q1 - 1);
-    if (f.empty() || f.find_first_of("\\/:") != std::string::npos || f.find("..") != std::string::npos) return {};
-    return f;
+    std::string k = std::string("\"") + key + "\"";
+    auto p = j.find(k);
+    if (p == std::string::npos) return {};
+    p = j.find(':', p + k.size());
+    if (p == std::string::npos) return {};
+    p = j.find('"', p + 1);
+    if (p == std::string::npos) return {};
+    std::string out;
+    for (size_t i = p + 1; i < j.size(); ++i) {
+        char c = j[i];
+        if (c == '"') return out;
+        if (c == '\\' && i + 1 < j.size()) {
+            char n = j[++i];
+            out += (n == 'n' ? '\n' : n == 't' ? '\t' : n);
+        } else out += c;
+    }
+    return {};
 }
+
+bool safe_file_name(const std::string& f)
+{
+    return !f.empty() && f.find_first_of("\\/:\"") == std::string::npos && f.find("..") == std::string::npos;
+}
+
+bool youtube_url(const std::string& u)
+{
+    static const char* ok[] = {"https://www.youtube.com/", "https://youtube.com/", "https://m.youtube.com/",
+                               "https://music.youtube.com/", "https://youtu.be/"};
+    if (u.size() > 300) return false;
+    for (char c : u)
+        if (c == '"' || c == ' ' || c == '\\' || (unsigned char)c < 0x21 || (unsigned char)c > 0x7E) return false;
+    for (auto* p : ok)
+        if (u.rfind(p, 0) == 0) return true;
+    return false;
+}
+
+bool exists(const std::wstring& p) { return GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES; }
 
 template <class T> void release(T*& p) { if (p) { p->Release(); p = nullptr; } }
 
-// Decoder thread: plays the file in a loop until stop.
-void decode_loop(std::wstring path)
+// ---------------------------------------------------------------------------
+// Deno arrives in parts (deno.exe.part0, part1, ...); join them once.
+// ---------------------------------------------------------------------------
+void join_deno()
+{
+    std::wstring exe = g.folder + L"deno.exe";
+    if (exists(exe) || !exists(g.folder + L"deno.exe.part0")) return;
+    std::wstring tmp = g.folder + L"deno.exe.joining";
+    HANDLE out = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (out == INVALID_HANDLE_VALUE) { log(VISE_LOG_WARN, "vicetube-video: can't write deno.exe"); return; }
+    std::vector<char> buf(1 << 20);
+    int parts = 0;
+    bool good = true;
+    for (int i = 0; i < 20; ++i) {
+        std::wstring part = g.folder + L"deno.exe.part" + std::to_wstring(i);
+        HANDLE in = CreateFileW(part.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (in == INVALID_HANDLE_VALUE) break;
+        DWORD n = 0;
+        while (ReadFile(in, buf.data(), (DWORD)buf.size(), &n, nullptr) && n > 0) {
+            DWORD w = 0;
+            if (!WriteFile(out, buf.data(), n, &w, nullptr) || w != n) { good = false; break; }
+        }
+        CloseHandle(in);
+        ++parts;
+        if (!good) break;
+    }
+    CloseHandle(out);
+    if (!good || parts == 0 || !MoveFileExW(tmp.c_str(), exe.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        DeleteFileW(tmp.c_str());
+        log(VISE_LOG_WARN, "vicetube-video: joining deno.exe failed");
+        return;
+    }
+    for (int i = 0; i < parts; ++i) DeleteFileW((g.folder + L"deno.exe.part" + std::to_wstring(i)).c_str());
+    log(VISE_LOG_INFO, "vicetube-video: deno.exe ready (" + std::to_string(parts) + " parts joined)");
+}
+
+// ---------------------------------------------------------------------------
+// Run yt-dlp hidden, collect what it prints.
+// ---------------------------------------------------------------------------
+int run_ytdlp(const std::wstring& args, std::string& output, DWORD timeout_ms)
+{
+    std::wstring exe = g.folder + L"yt-dlp.exe";
+    if (!exists(exe)) { output = "yt-dlp.exe is missing in plugins\\vicetube"; return -1; }
+
+    SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, TRUE};
+    HANDLE rd = nullptr, wr = nullptr;
+    if (!CreatePipe(&rd, &wr, &sa, 0)) { output = "can't start yt-dlp (pipe)"; return -1; }
+    SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+    HANDLE nul = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, nullptr);
+
+    STARTUPINFOW si{};
+    si.cb = sizeof si;
+    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    si.hStdInput = nul;
+    si.hStdOutput = wr;
+    si.hStdError = wr;
+    PROCESS_INFORMATION pi{};
+    std::wstring cmd = L"\"" + exe + L"\" " + args;
+    std::vector<wchar_t> line(cmd.begin(), cmd.end());
+    line.push_back(0);
+    BOOL ok = CreateProcessW(exe.c_str(), line.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr,
+                             g.folder.c_str(), &si, &pi);
+    CloseHandle(wr);
+    if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
+    if (!ok) { CloseHandle(rd); output = "can't start yt-dlp.exe"; return -1; }
+
+    DWORD start = GetTickCount();
+    char buf[4096];
+    bool done = false;
+    while (!done) {
+        DWORD avail = 0;
+        if (PeekNamedPipe(rd, nullptr, 0, nullptr, &avail, nullptr) && avail > 0) {
+            DWORD n = 0;
+            if (ReadFile(rd, buf, std::min<DWORD>(avail, sizeof buf), &n, nullptr) && n > 0) {
+                if (output.size() < 256 * 1024) output.append(buf, n);
+                continue;
+            }
+        }
+        if (WaitForSingleObject(pi.hProcess, 30) == WAIT_OBJECT_0) {
+            // drain what's left
+            for (;;) {
+                DWORD a = 0, n = 0;
+                if (!PeekNamedPipe(rd, nullptr, 0, nullptr, &a, nullptr) || a == 0) break;
+                if (!ReadFile(rd, buf, std::min<DWORD>(a, sizeof buf), &n, nullptr) || n == 0) break;
+                if (output.size() < 256 * 1024) output.append(buf, n);
+            }
+            done = true;
+        } else if (g.stop || GetTickCount() - start > timeout_ms) {
+            TerminateProcess(pi.hProcess, 1);
+            WaitForSingleObject(pi.hProcess, 2000);
+            output += g.stop ? "\nstopped" : "\nERROR: yt-dlp took too long";
+            done = true;
+        }
+    }
+    DWORD code = 1;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    CloseHandle(rd);
+    return (int)code;
+}
+
+std::vector<std::string> lines_of(const std::string& s)
+{
+    std::vector<std::string> out;
+    size_t a = 0;
+    while (a < s.size()) {
+        size_t b = s.find_first_of("\r\n", a);
+        if (b == std::string::npos) b = s.size();
+        if (b > a) out.push_back(s.substr(a, b - a));
+        a = b + 1;
+    }
+    return out;
+}
+
+// The last "ERROR:" line (or last line), short, without links.
+std::string ytdlp_problem(const std::string& out)
+{
+    auto ls = lines_of(out);
+    std::string pick;
+    for (auto& l : ls)
+        if (l.rfind("ERROR:", 0) == 0) pick = l;
+    if (pick.empty() && !ls.empty()) pick = ls.back();
+    if (pick.find("http") != std::string::npos) pick = pick.substr(0, pick.find("http")) + "(link)";
+    if (pick.size() > 160) pick.resize(160);
+    return pick.empty() ? "yt-dlp gave no answer" : pick;
+}
+
+std::wstring common_args()
+{
+    std::wstring cache = g.data + L"cache";
+    std::wstring a = L"--ignore-config --no-playlist --no-warnings --no-progress";
+    if (exists(g.folder + L"deno.exe")) a += L" --js-runtimes \"deno:" + g.folder + L"deno.exe\"";
+    a += L" --cache-dir \"" + cache + L"\"";
+    a += L" -f \"18/best[height<=360][vcodec!=none][acodec!=none][ext=mp4]/best[height<=480][vcodec!=none][acodec!=none]\"";
+    return a;
+}
+
+// YouTube page link -> direct video link (empty on failure, why = reason)
+std::string resolve(const std::string& url, std::string& why)
+{
+    std::string out;
+    int code = run_ytdlp(common_args() + L" -g -- \"" + widen(url) + L"\"", out, 90000);
+    if (g.stop) return {};
+    for (auto& l : lines_of(out))
+        if (l.rfind("https://", 0) == 0) return l;
+    why = "yt-dlp: " + ytdlp_problem(out) + " (code " + std::to_string(code) + ")";
+    return {};
+}
+
+// YouTube page link -> downloaded file (empty on failure)
+std::wstring download(const std::string& url, std::string& why)
+{
+    std::wstring file = g.data + L"current.mp4";
+    DeleteFileW(file.c_str());
+    std::string out;
+    int code = run_ytdlp(common_args() + L" --force-overwrites -o \"" + file + L"\" -- \"" + widen(url) + L"\"", out, 300000);
+    if (g.stop) return {};
+    if (code == 0 && exists(file)) return file;
+    why = "yt-dlp download: " + ytdlp_problem(out) + " (code " + std::to_string(code) + ")";
+    return {};
+}
+
+// ---------------------------------------------------------------------------
+// Sound: WASAPI shared mode, Windows converts the format for us.
+// ---------------------------------------------------------------------------
+void audio_loop(WAVEFORMATEX* wfx)
 {
     HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     bool co = SUCCEEDED(hr);
-    hr = MFStartup(MF_VERSION, MFSTARTUP_LITE);
-    if (FAILED(hr)) {
-        queue_event("{\"state\":\"error\",\"why\":\"MFStartup failed\"}");
-        if (co) CoUninitialize();
-        g.playing = false;
-        return;
-    }
+    IMMDeviceEnumerator* en = nullptr;
+    IMMDevice* dev = nullptr;
+    IAudioClient* client = nullptr;
+    IAudioRenderClient* render = nullptr;
+    ISimpleAudioVolume* vol = nullptr;
+    UINT32 frames = 0;
+    const UINT32 ch = wfx->nChannels;
+    const UINT32 rate = wfx->nSamplesPerSec;
+    UINT64 written = 0;
+    bool started = false;
 
+    hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, __uuidof(IMMDeviceEnumerator), (void**)&en);
+    if (SUCCEEDED(hr)) hr = en->GetDefaultAudioEndpoint(eRender, eConsole, &dev);
+    if (SUCCEEDED(hr)) hr = dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, (void**)&client);
+    if (SUCCEEDED(hr))
+        hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED,
+                                AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+                                2000000 /* 200 ms */, 0, wfx, nullptr);
+    if (SUCCEEDED(hr)) hr = client->GetBufferSize(&frames);
+    if (SUCCEEDED(hr)) hr = client->GetService(__uuidof(IAudioRenderClient), (void**)&render);
+    if (SUCCEEDED(hr) && SUCCEEDED(client->GetService(__uuidof(ISimpleAudioVolume), (void**)&vol)))
+        vol->SetMasterVolume(kVolume, nullptr);
+
+    if (FAILED(hr)) {
+        char b[96];
+        std::snprintf(b, sizeof b, "vicetube-video: sound output failed (0x%08lX), video plays silent", (unsigned long)hr);
+        log(VISE_LOG_WARN, b);
+    } else {
+        g.audio_ok = true;
+        // wait for a little sound (or the end)
+        while (!g.stop) {
+            size_t have;
+            { std::lock_guard<std::mutex> lk(g.amu); have = g.aq.size(); }
+            if (have >= (size_t)rate * ch / 20 || g.eof) break;
+            Sleep(5);
+        }
+        while (!g.stop) {
+            UINT32 pad = 0;
+            if (FAILED(client->GetCurrentPadding(&pad))) break;
+            UINT32 space = frames - pad;
+            UINT32 n = 0;
+            if (space > 0) {
+                std::lock_guard<std::mutex> lk(g.amu);
+                n = std::min<UINT32>(space, (UINT32)(g.aq.size() / ch));
+                if (n > 0) {
+                    BYTE* dst = nullptr;
+                    if (SUCCEEDED(render->GetBuffer(n, &dst))) {
+                        float* f = (float*)dst;
+                        for (UINT32 i = 0; i < n * ch; ++i) { f[i] = g.aq.front(); g.aq.pop_front(); }
+                        render->ReleaseBuffer(n, 0);
+                        written += n;
+                    } else n = 0;
+                }
+            }
+            if (!started && written > 0) { client->Start(); started = true; }
+            if (started) {
+                UINT32 p2 = 0;
+                client->GetCurrentPadding(&p2);
+                UINT64 played = written - p2;
+                g.audio_clock = g.audio_first + (LONGLONG)(played * 10000000ULL / rate);
+            }
+            if (g.eof) {
+                bool empty;
+                { std::lock_guard<std::mutex> lk(g.amu); empty = g.aq.size() < ch; }
+                UINT32 p3 = 0;
+                client->GetCurrentPadding(&p3);
+                if (empty && p3 == 0) break;
+            }
+            Sleep(5);
+        }
+        if (started) client->Stop();
+    }
+    release(vol);
+    release(render);
+    release(client);
+    release(dev);
+    release(en);
+    CoTaskMemFree(wfx);
+    if (co) CoUninitialize();
+    g.audio_done = true;
+}
+
+// ---------------------------------------------------------------------------
+// Decoder: reads video + sound from one source, keeps queues filled.
+// ---------------------------------------------------------------------------
+double audio_seconds()
+{
+    std::lock_guard<std::mutex> lk(g.amu);
+    if (!g.arate || !g.ach) return 0;
+    return (double)g.aq.size() / (g.arate * g.ach);
+}
+
+// Opens the source. Returns false (with why) if it can't be used.
+bool open_reader(const std::wstring& src, IMFSourceReader** out, DWORD& vidx, DWORD& aidx, std::string& why)
+{
     IMFAttributes* attrs = nullptr;
     MFCreateAttributes(&attrs, 2);
     attrs->SetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE);
     attrs->SetUINT32(MF_READWRITE_DISABLE_CONVERTERS, FALSE);
-
     IMFSourceReader* reader = nullptr;
-    hr = MFCreateSourceReaderFromURL(path.c_str(), attrs, &reader);
+    HRESULT hr = MFCreateSourceReaderFromURL(src.c_str(), attrs, &reader);
     release(attrs);
     if (FAILED(hr) || !reader) {
-        char b[160];
-        std::snprintf(b, sizeof b, "{\"state\":\"error\",\"why\":\"cannot open the video (0x%08lX)\"}", (unsigned long)hr);
-        queue_event(b);
-        MFShutdown();
-        if (co) CoUninitialize();
-        g.playing = false;
-        return;
+        char b[80];
+        std::snprintf(b, sizeof b, "cannot open the video (0x%08lX)", (unsigned long)hr);
+        why = b;
+        return false;
+    }
+    vidx = aidx = (DWORD)-1;
+    for (DWORD i = 0; i < 16; ++i) {
+        IMFMediaType* t = nullptr;
+        if (FAILED(reader->GetNativeMediaType(i, 0, &t))) break;
+        GUID major{};
+        t->GetGUID(MF_MT_MAJOR_TYPE, &major);
+        release(t);
+        if (major == MFMediaType_Video && vidx == (DWORD)-1) vidx = i;
+        else if (major == MFMediaType_Audio && aidx == (DWORD)-1) aidx = i;
     }
     reader->SetStreamSelection((DWORD)MF_SOURCE_READER_ALL_STREAMS, FALSE);
-    reader->SetStreamSelection((DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, TRUE);
+    if (vidx == (DWORD)-1) { why = "no picture in the video"; release(reader); return false; }
+    reader->SetStreamSelection(vidx, TRUE);
 
     IMFMediaType* want = nullptr;
     MFCreateMediaType(&want);
     want->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
     want->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
-    hr = reader->SetCurrentMediaType((DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, nullptr, want);
+    hr = reader->SetCurrentMediaType(vidx, nullptr, want);
     release(want);
-
     UINT32 w = 0, h = 0;
-    LONG stride = 0;
     IMFMediaType* got = nullptr;
-    if (SUCCEEDED(hr) && SUCCEEDED(reader->GetCurrentMediaType((DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, &got))) {
+    if (SUCCEEDED(hr) && SUCCEEDED(reader->GetCurrentMediaType(vidx, &got))) {
         MFGetAttributeSize(got, MF_MT_FRAME_SIZE, &w, &h);
-        UINT32 s = 0;
-        if (SUCCEEDED(got->GetUINT32(MF_MT_DEFAULT_STRIDE, &s))) stride = (LONG)s;
-        else stride = (LONG)(w * 4);
         release(got);
     }
     if (FAILED(hr) || w == 0 || h == 0 || w > kMaxW || h > kMaxH) {
-        char b[200];
-        std::snprintf(b, sizeof b, "{\"state\":\"error\",\"why\":\"unusable video format %ux%u (0x%08lX), max %ux%u\"}",
-                      w, h, (unsigned long)hr, kMaxW, kMaxH);
-        queue_event(b);
+        char b[120];
+        std::snprintf(b, sizeof b, "unusable picture %ux%u (0x%08lX), max %ux%u", w, h, (unsigned long)hr, kMaxW, kMaxH);
+        why = b;
         release(reader);
-        MFShutdown();
-        if (co) CoUninitialize();
-        g.playing = false;
-        return;
+        return false;
+    }
+    g.vw = w;
+    g.vh = h;
+
+    if (aidx != (DWORD)-1) {
+        reader->SetStreamSelection(aidx, TRUE);
+        IMFMediaType* at = nullptr;
+        MFCreateMediaType(&at);
+        at->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
+        at->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_Float);
+        if (FAILED(reader->SetCurrentMediaType(aidx, nullptr, at))) {
+            reader->SetStreamSelection(aidx, FALSE);
+            aidx = (DWORD)-1;
+        }
+        release(at);
+    }
+    *out = reader;
+    return true;
+}
+
+// Plays the opened source to the end. Returns the number of video frames read.
+size_t decode(IMFSourceReader* reader, DWORD vidx, DWORD aidx)
+{
+    size_t frames_read = 0;
+    // sound format
+    WAVEFORMATEX* wfx = nullptr;
+    if (aidx != (DWORD)-1) {
+        IMFMediaType* at = nullptr;
+        if (SUCCEEDED(reader->GetCurrentMediaType(aidx, &at))) {
+            UINT32 sz = 0;
+            if (FAILED(MFCreateWaveFormatExFromMFMediaType(at, &wfx, &sz))) wfx = nullptr;
+            release(at);
+        }
+    }
+    if (wfx) {
+        g.arate = wfx->nSamplesPerSec;
+        g.ach = wfx->nChannels;
+        g.has_audio = true;
+        g.audio = std::thread(audio_loop, wfx); // takes ownership of wfx
+    } else if (aidx != (DWORD)-1) {
+        reader->SetStreamSelection(aidx, FALSE);
+        aidx = (DWORD)-1;
     }
 
+    const uint32_t w = g.vw, h = g.vh;
+    bool v_end = false, a_end = (aidx == (DWORD)-1);
+    LONG stride = (LONG)(w * 4);
     {
-        char b[160];
-        std::snprintf(b, sizeof b, "{\"state\":\"playing\",\"w\":%u,\"h\":%u}", w, h);
-        queue_event(b);
+        IMFMediaType* got = nullptr;
+        if (SUCCEEDED(reader->GetCurrentMediaType(vidx, &got))) {
+            UINT32 s = 0;
+            if (SUCCEEDED(got->GetUINT32(MF_MT_DEFAULT_STRIDE, &s))) stride = (LONG)s;
+            release(got);
+        }
     }
 
-    std::vector<uint8_t> rgba((size_t)w * h * 4);
-    LARGE_INTEGER freq, t0, now;
-    QueryPerformanceFrequency(&freq);
-    QueryPerformanceCounter(&t0);
-    LONGLONG loop_base = 0; // 100 ns units added after each loop
-    LONGLONG last_ts = 0;
+    while (!g.stop && !(v_end && a_end)) {
+        // keep only a little decoded ahead
+        size_t vn;
+        { std::lock_guard<std::mutex> lk(g.vmu); vn = g.vq.size(); }
+        if (g.audio_done) { std::lock_guard<std::mutex> lk(g.amu); g.aq.clear(); } // nobody plays it
+        double as = g.has_audio ? audio_seconds() : 0;
+        if (vn >= kMaxFrames) {
+            if (g.has_audio && as < 0.1 && !a_end) {
+                std::lock_guard<std::mutex> lk(g.vmu); // sound is behind in the file: make room
+                g.vq.pop_front();
+            } else { Sleep(5); continue; }
+        }
+        if (as > kAudioHardCap || (as > kAudioAhead && vn >= 8)) { Sleep(5); continue; }
 
-    while (!g.stop) {
-        DWORD flags = 0;
+        DWORD idx = 0, flags = 0;
         LONGLONG ts = 0;
         IMFSample* sample = nullptr;
-        hr = reader->ReadSample((DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, nullptr, &flags, &ts, &sample);
-        if (FAILED(hr)) break;
+        HRESULT hr = reader->ReadSample((DWORD)MF_SOURCE_READER_ANY_STREAM, 0, &idx, &flags, &ts, &sample);
+        if (FAILED(hr)) {
+            char b[80];
+            std::snprintf(b, sizeof b, "video read failed (0x%08lX)", (unsigned long)hr);
+            log(VISE_LOG_WARN, std::string("vicetube-video: ") + b);
+            break;
+        }
         if (flags & MF_SOURCE_READERF_ENDOFSTREAM) {
-            release(sample);
-            // loop: back to the start
-            loop_base += last_ts + 400000;
-            PROPVARIANT pos;
-            PropVariantInit(&pos);
-            pos.vt = VT_I8;
-            pos.hVal.QuadPart = 0;
-            reader->SetCurrentPosition(GUID_NULL, pos);
-            PropVariantClear(&pos);
-            continue;
+            if (idx == vidx) v_end = true;
+            if (idx == aidx) a_end = true;
         }
         if (!sample) continue;
-        last_ts = ts;
-
-        // wait until this frame's time
-        LONGLONG due = loop_base + ts; // 100 ns
-        for (;;) {
-            if (g.stop) break;
-            QueryPerformanceCounter(&now);
-            LONGLONG el = (now.QuadPart - t0.QuadPart) * 10000000LL / freq.QuadPart;
-            LONGLONG wait = due - el;
-            if (wait <= 0) break;
-            Sleep((DWORD)std::min<LONGLONG>(wait / 10000 + 1, 20));
-        }
-        if (g.stop) { release(sample); break; }
 
         IMFMediaBuffer* buf = nullptr;
         if (SUCCEEDED(sample->ConvertToContiguousBuffer(&buf))) {
             BYTE* p = nullptr;
             DWORD len = 0;
             if (SUCCEEDED(buf->Lock(&p, nullptr, &len))) {
-                LONG s = stride == 0 ? (LONG)(w * 4) : stride;
-                LONG as = s < 0 ? -s : s;
-                if ((DWORD)as * h <= len) {
-                    for (UINT32 y = 0; y < h; ++y) {
-                        const BYTE* row = s > 0 ? p + (size_t)y * as : p + (size_t)(h - 1 - y) * as;
-                        uint8_t* out = rgba.data() + (size_t)y * w * 4;
-                        for (UINT32 x = 0; x < w; ++x) {
-                            out[x * 4 + 0] = row[x * 4 + 2]; // B G R X -> R G B A
-                            out[x * 4 + 1] = row[x * 4 + 1];
-                            out[x * 4 + 2] = row[x * 4 + 0];
-                            out[x * 4 + 3] = 255;
+                if (idx == vidx) {
+                    LONG s = stride == 0 ? (LONG)(w * 4) : stride;
+                    LONG abs_s = s < 0 ? -s : s;
+                    if ((DWORD)abs_s * h <= len) {
+                        VFrame f;
+                        f.w = w;
+                        f.h = h;
+                        f.ts = ts;
+                        f.rgba.resize((size_t)w * h * 4);
+                        for (UINT32 y = 0; y < h; ++y) {
+                            const BYTE* row = s > 0 ? p + (size_t)y * abs_s : p + (size_t)(h - 1 - y) * abs_s;
+                            uint8_t* o = f.rgba.data() + (size_t)y * w * 4;
+                            for (UINT32 x = 0; x < w; ++x) {
+                                o[x * 4 + 0] = row[x * 4 + 2]; // B G R X -> R G B A
+                                o[x * 4 + 1] = row[x * 4 + 1];
+                                o[x * 4 + 2] = row[x * 4 + 0];
+                                o[x * 4 + 3] = 255;
+                            }
                         }
+                        std::lock_guard<std::mutex> lk(g.vmu);
+                        g.vq.push_back(std::move(f));
+                        ++frames_read;
                     }
-                    std::lock_guard<std::mutex> lk(g.mu);
-                    g.latest.rgba = rgba;
-                    g.latest.w = w;
-                    g.latest.h = h;
-                    g.latest.seq++;
+                } else if (idx == aidx) {
+                    const float* f = (const float*)p;
+                    size_t n = len / sizeof(float);
+                    std::lock_guard<std::mutex> lk(g.amu);
+                    if (g.audio_first < 0) g.audio_first = ts;
+                    g.aq.insert(g.aq.end(), f, f + n);
                 }
                 buf->Unlock();
             }
@@ -256,40 +637,158 @@ void decode_loop(std::wstring path)
         }
         release(sample);
     }
+    return frames_read;
+}
 
+// After a stream gave nothing: stop the sound thread and clear, ready for another try.
+void reset_after_failed_stream()
+{
+    g.eof = true; // lets the sound thread finish
+    if (g.audio.joinable()) g.audio.join();
+    g.eof = false;
+    g.audio_done = false;
+    g.has_audio = false;
+    g.audio_ok = false;
+    g.audio_clock = -1;
+    g.arate = g.ach = 0;
+    { std::lock_guard<std::mutex> lk(g.amu); g.aq.clear(); g.audio_first = -1; }
+    { std::lock_guard<std::mutex> lk(g.vmu); g.vq.clear(); }
+}
+
+void worker_main(std::string url, std::wstring file)
+{
+    HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    bool co = SUCCEEDED(hr);
+    if (FAILED(MFStartup(MF_VERSION, MFSTARTUP_FULL))) {
+        queue_error("Media Foundation is not available");
+        if (co) CoUninitialize();
+        g.active = false;
+        return;
+    }
+
+    IMFSourceReader* reader = nullptr;
+    DWORD vidx = 0, aidx = 0;
+    std::string why;
+    bool opened = false;
+    bool streaming = false;
+
+    if (!url.empty()) {
+        queue_event("{\"state\":\"loading\"}");
+        CreateDirectoryW(g.data.c_str(), nullptr);
+        join_deno();
+        std::string direct = resolve(url, why);
+        if (!direct.empty() && !g.stop) {
+            opened = open_reader(widen(direct), &reader, vidx, aidx, why);
+            streaming = opened;
+            log(VISE_LOG_INFO, std::string("vicetube-video: stream ") + (opened ? "opened" : "failed: " + why));
+        }
+        if (!opened && !g.stop) {
+            log(VISE_LOG_INFO, "vicetube-video: downloading the video instead");
+            std::string why2;
+            std::wstring f = download(url, why2);
+            if (!f.empty()) opened = open_reader(f, &reader, vidx, aidx, why);
+            else why = why2;
+        }
+    } else {
+        opened = open_reader(file, &reader, vidx, aidx, why);
+    }
+
+    if (!opened || g.stop) {
+        if (!g.stop) {
+            queue_error(why);
+            log(VISE_LOG_WARN, "vicetube-video: " + why);
+        }
+        release(reader);
+        MFShutdown();
+        if (co) CoUninitialize();
+        g.active = false;
+        return;
+    }
+
+    log(VISE_LOG_INFO, "vicetube-video: " + std::to_string(g.vw) + "x" + std::to_string(g.vh) +
+                           (aidx != (DWORD)-1 ? ", with sound" : ", no sound"));
+    g.decoding = true;
+    size_t n = decode(reader, vidx, aidx);
+    if (n == 0 && streaming && !g.stop) {
+        // the link opened but gave no pictures: download instead
+        release(reader);
+        g.decoding = false;
+        reset_after_failed_stream();
+        log(VISE_LOG_INFO, "vicetube-video: stream gave nothing, downloading the video instead");
+        std::string why2;
+        std::wstring f = download(url, why2);
+        if (!f.empty() && !g.stop && open_reader(f, &reader, vidx, aidx, why2)) {
+            g.decoding = true;
+            decode(reader, vidx, aidx);
+        } else if (!g.stop) {
+            queue_error(why2);
+            log(VISE_LOG_WARN, "vicetube-video: " + why2);
+            release(reader);
+            MFShutdown();
+            if (co) CoUninitialize();
+            g.active = false;
+            return;
+        }
+    }
+    g.eof = true;
     release(reader);
     MFShutdown();
     if (co) CoUninitialize();
-    g.playing = false;
 }
 
 void stop_video()
 {
     g.stop = true;
     if (g.worker.joinable()) g.worker.join();
+    if (g.audio.joinable()) g.audio.join();
     g.stop = false;
-    g.playing = false;
+    g.active = false;
+    g.decoding = false;
+    g.eof = false;
+    g.audio_done = false;
+    g.has_audio = false;
+    g.audio_ok = false;
+    g.audio_clock = -1;
+    g.audio_first = -1;
+    g.arate = g.ach = 0;
+    g.wall_started = false;
+    g.wall_first = -1;
+    g.sent_playing = false;
+    { std::lock_guard<std::mutex> lk(g.vmu); g.vq.clear(); }
+    { std::lock_guard<std::mutex> lk(g.amu); g.aq.clear(); }
 }
 
-void start_video(const std::string& file)
+void start_video(const std::string& url, const std::string& file)
 {
     stop_video();
-    std::wstring path = g.folder + widen(file);
-    if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) {
-        queue_event("{\"state\":\"error\",\"why\":\"video file not found in plugins\\\\vicetube\"}");
-        return;
+    std::wstring path;
+    if (url.empty()) {
+        path = g.folder + widen(file);
+        if (!exists(path)) {
+            queue_error("video file not found in plugins\\vicetube");
+            return;
+        }
+        log(VISE_LOG_INFO, "vicetube-video: playing " + file);
+    } else {
+        log(VISE_LOG_INFO, "vicetube-video: loading a YouTube video");
     }
-    log(VISE_LOG_INFO, "vicetube-video: playing " + file);
-    g.playing = true;
-    g.worker = std::thread(decode_loop, path);
+    g.active = true;
+    g.worker = std::thread(worker_main, url, path);
 }
 
 void VISE_CALL on_play(void*, vise_str_view_t, vise_str_view_t payload)
 {
     std::string j(payload.data ? payload.data : "", payload.len);
-    std::string f = json_file(j);
-    if (f.empty()) f = "clip.mp4";
-    start_video(f);
+    std::string url = json_str(j, "url");
+    std::string file = json_str(j, "file");
+    if (!url.empty()) {
+        if (!youtube_url(url)) { queue_error("only YouTube links can be played"); return; }
+        start_video(url, "");
+        return;
+    }
+    if (file.empty()) file = "clip.mp4";
+    if (!safe_file_name(file)) { queue_error("bad file name"); return; }
+    start_video("", file);
 }
 
 void VISE_CALL on_stop(void*, vise_str_view_t, vise_str_view_t)
@@ -314,9 +813,29 @@ void get_ui()
     log(VISE_LOG_INFO, "vicetube-video: game picture upload ready");
 }
 
+// The time of the picture that should be on screen now (100 ns), -1 = not yet.
+LONGLONG play_clock()
+{
+    // with sound: the sound card's position is the clock
+    if (g.has_audio && !g.audio_done) return g.audio_ok ? (LONGLONG)g.audio_clock : -1;
+    // no sound (or the sound ended / failed): wall clock
+    std::lock_guard<std::mutex> lk(g.vmu);
+    if (!g.wall_started) {
+        if (g.vq.empty()) return -1;
+        QueryPerformanceFrequency(&g.qpf);
+        QueryPerformanceCounter(&g.wall0);
+        LONGLONG ac = g.audio_clock;
+        g.wall_first = ac >= 0 ? ac : g.vq.front().ts;
+        g.wall_started = true;
+    }
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    return g.wall_first + (now.QuadPart - g.wall0.QuadPart) * 10000000LL / g.qpf.QuadPart;
+}
+
 void VISE_CALL on_tick(void*, double dt)
 {
-    // send queued events (from the decoder thread)
+    // send queued events (from the worker threads)
     std::vector<std::string> evs;
     {
         std::lock_guard<std::mutex> lk(g.msg_mu);
@@ -328,35 +847,59 @@ void VISE_CALL on_tick(void*, double dt)
             g.host->emit_event(g.host->ctx, view("vicetube.video"), vise_str_view_t{e.c_str(), e.size()}, 0);
     }
 
+    if (!g.active || !g.decoding) return;
+
+    // finished?
+    if (g.eof) {
+        bool vempty;
+        { std::lock_guard<std::mutex> lk(g.vmu); vempty = g.vq.empty(); }
+        bool sound_left = g.has_audio && g.audio_ok && !g.audio_done;
+        if (vempty && !sound_left) {
+            if (g.worker.joinable()) g.worker.join();
+            if (g.audio.joinable()) g.audio.join();
+            g.active = false;
+            g.decoding = false;
+            log(VISE_LOG_INFO, "vicetube-video: video ended");
+            const char* e = "{\"state\":\"ended\"}";
+            if (g.host->emit_event) g.host->emit_event(g.host->ctx, view("vicetube.video"), view(e), 0);
+            return;
+        }
+    }
+
     g.since_upload += dt;
-    if (!g.playing || g.since_upload < 1.0 / 30.0) return;
+    if (g.since_upload < 1.0 / 30.0) return;
+    LONGLONG now = play_clock();
+    if (now < 0) return;
+
+    VFrame f;
+    bool have = false;
+    {
+        std::lock_guard<std::mutex> lk(g.vmu);
+        while (!g.vq.empty() && g.vq.front().ts <= now) {
+            f = std::move(g.vq.front());
+            g.vq.pop_front();
+            have = true;
+        }
+    }
+    if (!have) return;
     get_ui();
     if (!g.ui_ok) return;
 
-    Frame f;
-    {
-        std::lock_guard<std::mutex> lk(g.mu);
-        if (g.latest.seq == g.uploaded) return;
-        f.rgba = g.latest.rgba;
-        f.w = g.latest.w;
-        f.h = g.latest.h;
-        f.seq = g.latest.seq;
-    }
     uint64_t key = 0;
     vise_status_t st = g.ui.picture_rgba(g.ui.ctx, kPicture, f.w, f.h, f.rgba.data(), f.rgba.size(), &key);
-    g.uploaded = f.seq;
     g.since_upload = 0;
     static int fails = 0;
     if (st != VISE_OK && fails < 5) {
         ++fails;
         log(VISE_LOG_WARN, std::string("vicetube-video: picture upload failed: ") + vise_status_name(st));
     }
-    static bool first = true;
-    if (st == VISE_OK && first) {
-        first = false;
-        char b[64];
-        std::snprintf(b, sizeof b, "vicetube-video: first frame up, key 0x%016llX", (unsigned long long)key);
-        log(VISE_LOG_INFO, b);
+    if (st == VISE_OK && !g.sent_playing) {
+        g.sent_playing = true;
+        char b[160];
+        std::snprintf(b, sizeof b, "{\"state\":\"playing\",\"w\":%u,\"h\":%u,\"sound\":%s}", f.w, f.h,
+                      g.has_audio && g.audio_ok ? "true" : "false");
+        log(VISE_LOG_INFO, std::string("vicetube-video: ") + b);
+        if (g.host->emit_event) g.host->emit_event(g.host->ctx, view("vicetube.video"), view(b), 0);
     }
 }
 
@@ -373,6 +916,13 @@ std::wstring plugin_folder()
     return p + L"vicetube\\";
 }
 
+std::wstring data_folder()
+{
+    wchar_t buf[MAX_PATH] = {};
+    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, 0, buf))) return std::wstring(buf) + L"\\ViceTube\\";
+    return g.folder + L"data\\";
+}
+
 } // namespace
 
 VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
@@ -387,12 +937,13 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
     info->author = view(kAuthor);
     g.host = host;
     g.folder = plugin_folder();
+    g.data = data_folder();
 
     vise_status_t st = host->register_tick(host->ctx, &on_tick, nullptr, &g.tick);
     if (st != VISE_OK) return st;
     host->subscribe_event(host->ctx, view("vicetube.play"), &on_play, nullptr, &g.ev_play);
     host->subscribe_event(host->ctx, view("vicetube.stop"), &on_stop, nullptr, &g.ev_stop);
-    log(VISE_LOG_INFO, "vicetube-video " + std::string(kVersion) + " loaded, videos from " + narrow(g.folder));
+    log(VISE_LOG_INFO, "vicetube-video " + std::string(kVersion) + " loaded");
     return VISE_OK;
 }
 
