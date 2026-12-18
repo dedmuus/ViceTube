@@ -1,4 +1,4 @@
--- ViceTube TV test v0.10 (step 2 of the ViceTube plan).
+-- ViceTube TV test v0.11 (step 2 of the ViceTube plan).
 -- Finds TVs near you and tries to put a test picture on the TV's own screen.
 -- Everything it learns goes to vise.log, lines start with "[ViceTube]".
 --
@@ -128,6 +128,7 @@ local clock_ms = 0.0 -- game time from the tick's dt
 local CARD_NAME = "vicetube_card"
 local CARD_W, CARD_H = 320, 180
 local card_buf: buffer? = nil
+local paused_binks: { number } = {}
 local card_row = 0
 local chan = { on = false, rt = 0, card = nil :: string?, tv = nil :: string?, free_at = 0.0, logged = false }
 
@@ -788,6 +789,31 @@ local function card_step()
     end
 end
 
+-- The game's TV plays a Bink movie (picture + sound). Pause every loaded one while
+-- the ViceTube channel is on, and play them again after.
+local function pause_binks()
+    paused_binks = {}
+    local found = {}
+    for id = 0, 255 do
+        local ok, st = call("GRAPHICS::_GET_BINK_MOVIE_LOAD_STATE", "i32->i32", id)
+        if ok and type(st) == "number" and st ~= 0 then
+            found[#found + 1] = string.format("%d=%d", id, st)
+            local okp = call("GRAPHICS::_PAUSE_BINK_MOVIE", "i32->", id)
+            if okp then paused_binks[#paused_binks + 1] = id end
+        end
+    end
+    log("channel: game movies found (id=state): " .. (if #found > 0 then table.concat(found, " ") else "none")
+        .. ", paused " .. #paused_binks)
+end
+
+local function resume_binks()
+    for _, id in paused_binks do
+        call("GRAPHICS::PLAY_BINK_MOVIE", "i32->", id)
+    end
+    if #paused_binks > 0 then log("channel: game movies playing again: " .. #paused_binks) end
+    paused_binks = {}
+end
+
 local function chan_on()
     local ent = show_ent()
     if ent == nil then
@@ -812,6 +838,7 @@ local function chan_on()
     log("channel: bind to TV: " .. (oku and tostring(r) or "err"))
     chan.tv = ent
     chan.on = true
+    pause_binks()
     chan.free_at = 0
     chan.logged = false
     say("ViceTube channel ON. NUMPAD3 again = normal TV")
@@ -827,6 +854,7 @@ local function chan_off(free: boolean)
     end
     chan.on = false
     chan.tv = nil
+    resume_binks()
     if chan.rt ~= 0 then
         chan.free_at = clock_ms + 1000 -- free our screen a second later, once the TV let go of it
     end
@@ -864,7 +892,7 @@ vise.on_tick(function(dt: number)
         started = true
         local ok, r = call("HUD::GET_DEFAULT_SCRIPT_RENDERTARGET_RENDER_ID", "->i32")
         if ok and type(r) == "number" then default_rid = r end
-        log(string.format("loaded v0.10: %d models in list, default render id %d. NUMPAD1 look, NUMPAD5 near, NUMPAD4 old scan, NUMPAD2 screen test, NUMPAD3 ViceTube channel on/off, NUMPAD7 auto TV test, NUMPAD6 single ways, NUMPAD0 stop", (if load_catalog() then MODEL_COUNT else 0), default_rid))
+        log(string.format("loaded v0.11: %d models in list, default render id %d. NUMPAD1 look, NUMPAD5 near, NUMPAD4 old scan, NUMPAD2 screen test, NUMPAD3 ViceTube channel on/off, NUMPAD7 auto TV test, NUMPAD6 single ways, NUMPAD0 stop", (if load_catalog() then MODEL_COUNT else 0), default_rid))
     end
     local I = vise.input
     if I.just_pressed("NUMPAD1") then look() end
