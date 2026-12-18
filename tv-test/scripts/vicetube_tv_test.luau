@@ -1,4 +1,4 @@
--- ViceTube TV test v0.31 (step 2 of the ViceTube plan).
+-- ViceTube TV test v0.32 (step 2 of the ViceTube plan).
 -- Finds TVs near you and tries to put a test picture on the TV's own screen.
 -- Everything it learns goes to vise.log, lines start with "[ViceTube]".
 --
@@ -136,7 +136,7 @@ local FRAME_NAME = "vicetube_frame"
 local FRAME_KEY = vise.mm3_64(FRAME_NAME)
 local video = { state = "none", why = "" }
 local card_row = 0
-local chan = { on = false, rt = 0, card = nil :: string?, tv = nil :: string?, tvs = {} :: { string }, tv_live = {} :: { [string]: boolean }, next_check = 0.0, lent = false, next_pick = 0.0, free_at = 0.0, logged = false, user_paused = false, tuned = true, flip = 0, flip_at = 0.0, near = false }
+local chan = { on = false, rt = 0, card = nil :: string?, tv = nil :: string?, tvs = {} :: { string }, tv_live = {} :: { [string]: boolean }, next_check = 0.0, lent = false, next_pick = 0.0, free_at = 0.0, logged = false, user_paused = false, tuned = true, flip = 0, flip_at = 0.0, near = false, snap_at = 0.0, snap_dir = "" }
 
 local MODES = {
     { mode = "ours", label = "our picture" },
@@ -1149,8 +1149,21 @@ local function chan_tune(on: boolean)
     end
 end
 
+-- Learning the game's channels: which Bink movies are loaded/playing after a flip
+local function snap_tick()
+    if chan.snap_at == 0 or clock_ms < chan.snap_at then return end
+    chan.snap_at = 0
+    local found = {}
+    for id = 0, 15 do
+        local ok, st = call("GRAPHICS::_GET_BINK_MOVIE_LOAD_STATE", "i32->i32", id)
+        if ok and type(st) == "number" and st ~= 0 then found[#found + 1] = string.format("%d=%d", id, st) end
+    end
+    log("tv: after flip " .. chan.snap_dir .. (if chan.tuned then " (ViceTube)" else "") .. ": movies " .. table.concat(found, " "))
+end
+
 local function chan_tick()
     card_step()
+    snap_tick()
     if chan.free_at > 0 and clock_ms >= chan.free_at and not chan.on then
         if chan.rt == glass_own() then
             log("channel: kept screen " .. chan.rt .. " (the phone app uses it)")
@@ -2149,6 +2162,7 @@ pcall(vise.events.on, "vicetube.pad", function(p: any)
         -- watching TV: D-pad up / down = ViceTube volume, left / right = change channel
         if (p.btn == "left" or p.btn == "right") and clock_ms >= chan.flip_at then
             chan.flip_at = clock_ms + 350 -- a held button repeats: one flip per press
+            chan.snap_at, chan.snap_dir = clock_ms + 1200, p.btn -- learn: which game movie is on now
             local d = if p.btn == "right" then 1 else -1
             if chan.tuned then
                 chan_tune(false)
@@ -2221,7 +2235,7 @@ vise.on_tick(function(dt: number)
         started = true
         local ok, r = call("HUD::GET_DEFAULT_SCRIPT_RENDERTARGET_RENDER_ID", "->i32")
         if ok and type(r) == "number" then default_rid = r end
-        log(string.format("loaded v0.31: %d models in list, default render id %d. NUMPAD1 look, NUMPAD5 near, NUMPAD4 old scan, NUMPAD2 screen test, NUMPAD3 ViceTube + YouTube test, NUMPAD9 ViceTube + clip, NUMPAD8 phone app, NUMPAD7 phone drawing way, NUMPAD6 single ways, NUMPAD0 stop", (if load_catalog() then MODEL_COUNT else 0), default_rid))
+        log(string.format("loaded v0.32: %d models in list, default render id %d. NUMPAD1 look, NUMPAD5 near, NUMPAD4 old scan, NUMPAD2 screen test, NUMPAD3 ViceTube + YouTube test, NUMPAD9 ViceTube + clip, NUMPAD8 phone app, NUMPAD7 phone drawing way, NUMPAD6 single ways, NUMPAD0 stop", (if load_catalog() then MODEL_COUNT else 0), default_rid))
     end
     local I = vise.input
     if I.just_pressed("NUMPAD1") then look() end
