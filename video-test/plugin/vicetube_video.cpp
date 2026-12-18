@@ -11,11 +11,16 @@
 //   vicetube.stop
 //   vicetube.pause / vicetube.resume   (the game's pause menu is open / closed)
 //   vicetube.look   payload: {"bright":0.6}   picture brightness (0.1 .. 1.5)
+//   vicetube.search payload: {"q":"cats","thumbs":true}   YouTube search (15 results)
+//   vicetube.prepare  (cache allowed) copies Windows Segoe UI fonts into scripts/vicetube_cache
 //   vicetube.space  payload: {"gain":1,"pan":0,"dull":0}   where the TV is from the camera:
 //                   gain 0..1, pan -1 (left) .. 1 (right), dull 0..1 (far / other room)
 // The sound is mixed to one speaker (the TV), panned, filtered like a TV
 // speaker in a room, and gets duller with distance.
 // Events it sends:
+//   vicetube.results payload: {"q":"..","items":[{"id","title","channel","dur"}],"why":".."}
+//   vicetube.thumb   payload: {"id":".."}   scripts/vicetube_cache/<id>.jpg is ready
+//   vicetube.ready   payload: {"fonts":2}   fonts copied (after vicetube.prepare)
 //   vicetube.video  payload: {"state":"loading"|"playing"|"ended"|"stopped"|"error", "w":..,"h":..,"why":".."}
 //
 // YouTube links are turned into a direct video link by yt-dlp.exe (with
@@ -35,6 +40,7 @@
 #include <audioclient.h>
 #include <audiopolicy.h>
 #include <shlobj.h>
+#include <urlmon.h>
 
 #include <algorithm>
 #include <cmath>
@@ -53,7 +59,7 @@
 namespace {
 
 constexpr const char* kName = "vicetube-video";
-constexpr const char* kVersion = "0.3.1";
+constexpr const char* kVersion = "0.4.0";
 constexpr const char* kAuthor = "ViceTube";
 constexpr const char* kPicture = "vicetube_frame";
 constexpr uint32_t kMaxW = 1024;
@@ -76,7 +82,10 @@ struct State {
     vise_handle_t tick{};
     vise_handle_t ev_play{};
     vise_handle_t ev_stop{};
-    vise_handle_t ev_more[4]{};
+    vise_handle_t ev_more[6]{};
+    std::thread search;
+    std::atomic<bool> search_cancel{false};
+    std::wstring thumbs; // VODKA/scripts/vicetube_cache/
     vise_gameui_api_v1 ui{};
     bool ui_ok = false;
 
@@ -265,7 +274,7 @@ void join_deno()
 // ---------------------------------------------------------------------------
 // Run yt-dlp hidden, collect what it prints.
 // ---------------------------------------------------------------------------
-int run_ytdlp(const std::wstring& args, std::string& output, DWORD timeout_ms)
+int run_ytdlp(const std::wstring& args, std::string& output, DWORD timeout_ms, const std::atomic<bool>& cancel = g.stop)
 {
     std::wstring exe = g.folder + L"yt-dlp.exe";
     if (!exists(exe)) { output = "yt-dlp.exe is missing in plugins\\vicetube"; return -1; }
@@ -314,10 +323,10 @@ int run_ytdlp(const std::wstring& args, std::string& output, DWORD timeout_ms)
                 if (output.size() < 256 * 1024) output.append(buf, n);
             }
             done = true;
-        } else if (g.stop || GetTickCount() - start > timeout_ms) {
+        } else if (cancel || GetTickCount() - start > timeout_ms) {
             TerminateProcess(pi.hProcess, 1);
             WaitForSingleObject(pi.hProcess, 2000);
-            output += g.stop ? "\nstopped" : "\nERROR: yt-dlp took too long";
+            output += cancel ? "\nstopped" : "\nERROR: yt-dlp took too long";
             done = true;
         }
     }
@@ -879,6 +888,130 @@ void VISE_CALL on_play(void*, vise_str_view_t, vise_str_view_t payload)
     start_video("", file);
 }
 
+
+// ---------------------------------------------------------------------------
+// Search: yt-dlp lists results; thumbnails are saved for the phone app.
+// ---------------------------------------------------------------------------
+bool video_id_ok(const std::string& id)
+{
+    if (id.size() != 11) return false;
+    for (char c : id)
+        if (!(isalnum((unsigned char)c) || c == '-' || c == '_')) return false;
+    return true;
+}
+
+void search_main(std::string q, bool thumbs)
+{
+    HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    bool co = SUCCEEDED(hr);
+    CreateDirectoryW(g.data.c_str(), nullptr);
+    join_deno();
+    std::wstring args = L"--ignore-config --no-warnings --encoding utf-8 --flat-playlist --cache-dir \"" + g.data +
+                        L"cache\" --print \"%(id)s\t%(duration)s\t%(channel)s\t%(title)s\" -- \"ytsearch15:" + widen(q) + L"\"";
+    std::string out;
+    int code = run_ytdlp(args, out, 60000, g.search_cancel);
+    if (g.search_cancel) { if (co) CoUninitialize(); return; }
+    std::vector<std::string> ids;
+    std::string items;
+    for (auto& l : lines_of(out)) {
+        std::vector<std::string> f;
+        size_t a = 0;
+        for (int i = 0; i < 3; ++i) {
+            size_t b = l.find('\t', a);
+            if (b == std::string::npos) break;
+            f.push_back(l.substr(a, b - a));
+            a = b + 1;
+        }
+        if (f.size() != 3 || !video_id_ok(f[0])) continue;
+        f.push_back(l.substr(a));
+        double dur = std::atof(f[1].c_str());
+        if (!items.empty()) items += ",";
+        char d[32];
+        std::snprintf(d, sizeof d, "%d", (int)dur);
+        items += "{\"id\":\"" + f[0] + "\",\"dur\":" + d + ",\"channel\":\"" + json_escape(f[2] == "NA" ? "" : f[2]) +
+                 "\",\"title\":\"" + json_escape(f[3]) + "\"}";
+        ids.push_back(f[0]);
+    }
+    std::string ev = "{\"q\":\"" + json_escape(q) + "\",\"items\":[" + items + "]";
+    if (ids.empty()) ev += ",\"why\":\"" + json_escape(code == 0 ? "nothing found" : ytdlp_problem(out)) + "\"";
+    ev += "}";
+    {
+        std::lock_guard<std::mutex> lk(g.msg_mu);
+        g.pending_events.push_back("R" + ev);
+    }
+    log(VISE_LOG_INFO, "vicetube-video: search found " + std::to_string(ids.size()) + " videos");
+    if (thumbs && !g.thumbs.empty()) {
+        CreateDirectoryW(g.thumbs.c_str(), nullptr);
+        for (auto& id : ids) {
+            if (g.search_cancel) break;
+            std::wstring file = g.thumbs + widen(id) + L".jpg";
+            if (!exists(file)) {
+                std::wstring url = L"https://i.ytimg.com/vi/" + widen(id) + L"/mqdefault.jpg";
+                std::wstring tmp = file + L".part";
+                if (FAILED(URLDownloadToFileW(nullptr, url.c_str(), tmp.c_str(), 0, nullptr)) ||
+                    !MoveFileExW(tmp.c_str(), file.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+                    DeleteFileW(tmp.c_str());
+                    continue;
+                }
+            }
+            std::lock_guard<std::mutex> lk(g.msg_mu);
+            g.pending_events.push_back("T{\"id\":\"" + id + "\"}");
+        }
+    }
+    if (co) CoUninitialize();
+}
+
+// Keeps the thumbnail folder small: removes the oldest beyond 300 files.
+void trim_thumbs()
+{
+    if (g.thumbs.empty()) return;
+    struct F { FILETIME t; std::wstring n; };
+    std::vector<F> files;
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW((g.thumbs + L"*.jpg").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do files.push_back({fd.ftLastWriteTime, fd.cFileName}); while (FindNextFileW(h, &fd));
+    FindClose(h);
+    if (files.size() <= 300) return;
+    std::sort(files.begin(), files.end(), [](const F& a, const F& b) { return CompareFileTime(&a.t, &b.t) < 0; });
+    for (size_t i = 0; i + 300 < files.size(); ++i) DeleteFileW((g.thumbs + files[i].n).c_str());
+}
+
+void VISE_CALL on_search(void*, vise_str_view_t, vise_str_view_t payload)
+{
+    std::string j(payload.data ? payload.data : "", payload.len);
+    std::string q = json_str(j, "q");
+    bool thumbs = j.find("\"thumbs\":true") != std::string::npos;
+    std::string clean;
+    for (char c : q)
+        if ((unsigned char)c >= 0x20 && c != '"' && c != '\\') clean += c;
+    if (clean.size() > 80) clean.resize(80);
+    g.search_cancel = true;
+    if (g.search.joinable()) g.search.join();
+    g.search_cancel = false;
+    if (clean.empty()) return;
+    log(VISE_LOG_INFO, "vicetube-video: searching");
+    g.search = std::thread(search_main, clean, thumbs);
+}
+
+void VISE_CALL on_prepare(void*, vise_str_view_t, vise_str_view_t)
+{
+    if (g.thumbs.empty()) return;
+    CreateDirectoryW(g.thumbs.c_str(), nullptr);
+    wchar_t win[MAX_PATH] = {};
+    if (!GetWindowsDirectoryW(win, MAX_PATH)) return;
+    const wchar_t* fonts[][2] = {{L"segoeui.ttf", L"ui.ttf"}, {L"segoeuib.ttf", L"ui_bold.ttf"}};
+    int copied = 0;
+    for (auto& f : fonts) {
+        std::wstring dst = g.thumbs + f[1];
+        if (exists(dst)) { ++copied; continue; }
+        if (CopyFileW((std::wstring(win) + L"\\Fonts\\" + f[0]).c_str(), dst.c_str(), TRUE)) ++copied;
+    }
+    std::string ev = "P{\"fonts\":" + std::to_string(copied) + "}";
+    std::lock_guard<std::mutex> lk(g.msg_mu);
+    g.pending_events.push_back(ev);
+}
+
 void VISE_CALL on_stop(void*, vise_str_view_t, vise_str_view_t)
 {
     stop_video();
@@ -976,9 +1109,14 @@ void VISE_CALL on_tick(void*, double dt)
         evs.swap(g.pending_events);
     }
     for (auto& e : evs) {
-        log(VISE_LOG_INFO, "vicetube-video: " + e);
+        const char* name = "vicetube.video";
+        std::string body = e;
+        if (!e.empty() && e[0] == 'R') { name = "vicetube.results"; body = e.substr(1); }
+        else if (!e.empty() && e[0] == 'T') { name = "vicetube.thumb"; body = e.substr(1); }
+        else if (!e.empty() && e[0] == 'P') { name = "vicetube.ready"; body = e.substr(1); }
+        else log(VISE_LOG_INFO, "vicetube-video: " + e);
         if (g.host->emit_event)
-            g.host->emit_event(g.host->ctx, view("vicetube.video"), vise_str_view_t{e.c_str(), e.size()}, 0);
+            g.host->emit_event(g.host->ctx, view(name), vise_str_view_t{body.c_str(), body.size()}, 0);
     }
 
     if (!g.active || !g.decoding) return;
@@ -1072,6 +1210,8 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
     g.host = host;
     g.folder = plugin_folder();
     g.data = data_folder();
+    g.thumbs = g.folder + L"..\\..\\scripts\\vicetube_cache\\";
+    trim_thumbs();
 
     vise_status_t st = host->register_tick(host->ctx, &on_tick, nullptr, &g.tick);
     if (st != VISE_OK) return st;
@@ -1081,6 +1221,8 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
     host->subscribe_event(host->ctx, view("vicetube.resume"), &on_resume, nullptr, &g.ev_more[1]);
     host->subscribe_event(host->ctx, view("vicetube.look"), &on_look, nullptr, &g.ev_more[2]);
     host->subscribe_event(host->ctx, view("vicetube.space"), &on_space, nullptr, &g.ev_more[3]);
+    host->subscribe_event(host->ctx, view("vicetube.search"), &on_search, nullptr, &g.ev_more[4]);
+    host->subscribe_event(host->ctx, view("vicetube.prepare"), &on_prepare, nullptr, &g.ev_more[5]);
     log(VISE_LOG_INFO, "vicetube-video " + std::string(kVersion) + " loaded");
     return VISE_OK;
 }
@@ -1088,6 +1230,8 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
 VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host)
 {
     stop_video();
+    g.search_cancel = true;
+    if (g.search.joinable()) g.search.join();
     if (host && host->unregister_tick) host->unregister_tick(host->ctx, g.tick);
     if (host && host->unsubscribe_event) {
         host->unsubscribe_event(host->ctx, g.ev_play);

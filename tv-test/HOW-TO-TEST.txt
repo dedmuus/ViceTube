@@ -41,6 +41,10 @@ middle of the TV screen.
              It finds the TV by itself.
   NUMPAD 9   same, but plays the test clip
              (beeps once a second).
+  NUMPAD 8   open / close the ViceTube phone app
+             (it also has its own tile on the phone).
+             D-pad / arrows move, A / Enter picks,
+             B / Backspace goes back.
   NUMPAD +/- TV brightness (while the channel is on).
   The video pauses with the game's pause menu,
   and the sound comes from where the TV is.
