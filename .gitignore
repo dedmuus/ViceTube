@@ -1,0 +1,13 @@
+# Never commit personal data: sign-in cookies, settings, logs.
+*cookie*
+*Cookie*
+*.ini
+!examples/*.example.ini
+*.log
+*.log.*
+*secret*
+*token*
+.env
+build/
+build-*/
+video-test/plugin/remote_page.inc

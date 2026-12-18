@@ -1,0 +1,78 @@
+ViceTube - TV test
+==================
+
+What this does
+--------------
+Looks for the TV near you, then tries to put a
+colour-bar test picture on the TV's own screen.
+It changes nothing saved in your game.
+
+Save your game first, just in case.
+
+
+1. Copy the files
+-----------------
+Copy these 3 files into your VODKA scripts folder
+(%LOCALAPPDATA%\VODKA\scripts):
+
+  scripts\vicetube_tv_test.luau
+      -> goes in  VODKA\scripts\
+
+  scripts\lib\vicetube_props_hash.luau
+  scripts\lib\vicetube_props_name.luau
+      -> go in    VODKA\scripts\lib\
+
+The 2 lib files are only needed for the
+old scan (NUMPAD 4). NUMPAD 1 works without them.
+
+You can do this while the game is running.
+VISE loads it by itself.
+
+
+2. In the game
+--------------
+Go to your Y apartment. Sit on the couch.
+Turn the TV on. Point the camera at the
+middle of the TV screen.
+
+  NUMPAD 3   ViceTube channel on / off,
+             plays a YouTube test video with sound.
+             Face the TV first (TV on).
+             It finds the TV by itself.
+  NUMPAD 9   same, but plays the test clip
+             (beeps once a second).
+  NUMPAD 8   open / close the ViceTube phone app
+  NUMPAD 7   (app open) other way of drawing on the phone
+             (it also has its own tile on the phone).
+             D-pad / arrows move, A / Enter picks,
+             B / Backspace goes back.
+  NUMPAD +/- TV brightness (while the channel is on).
+  The video pauses with the game's pause menu,
+  and the sound comes from where the TV is.
+
+  YouTube needs the helper plugin:
+  plugins\vicetube-video.asi, plus yt-dlp.exe
+  and deno.exe in plugins\vicetube\
+  NUMPAD 0   stop and clean up
+
+  Older test keys (not needed):
+  NUMPAD 1 look, NUMPAD 5 near, NUMPAD 7 auto test,
+  NUMPAD 6 single ways, NUMPAD 2 screen test, NUMPAD 4 old scan
+
+Messages show at the bottom of the screen.
+
+After each NUMPAD 3, look at the TV for a few seconds.
+Write down which way number made colour bars
+(or anything strange) show on the TV.
+
+
+3. Tell me
+----------
+- What NUMPAD 1 said at the bottom of the screen
+- Which NUMPAD 3 way numbers changed the TV
+- Then I'll read vise.log myself (lines start with [ViceTube])
+
+
+To remove it
+------------
+Delete the 3 files again.

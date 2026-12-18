@@ -1,0 +1,9 @@
+.vt-bar { position: fixed; left: 16px; bottom: 16px; z-index: 99999; display: flex; gap: 8px; align-items: center;
+  background: rgba(15,15,15,.92); border: 1px solid #333; border-radius: 22px; padding: 6px 8px 6px 14px;
+  font: 600 13px/1 Roboto, Arial, sans-serif; color: #fff; box-shadow: 0 4px 16px rgba(0,0,0,.4); }
+.vt-logo { color: #aaa; margin-right: 2px; }
+.vt-btn { background: #272727; color: #fff; border: 0; border-radius: 16px; padding: 8px 12px; font: inherit; cursor: pointer; }
+.vt-btn:hover { background: #3a3a3a; }
+.vt-btn.vt-red { background: #ff0033; }
+.vt-toast { position: fixed; left: 16px; bottom: 64px; z-index: 99999; background: #333; color: #fff; padding: 8px 14px;
+  border-radius: 16px; font: 500 13px/1.2 Roboto, Arial, sans-serif; }

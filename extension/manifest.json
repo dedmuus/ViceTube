@@ -1,0 +1,18 @@
+{
+  "manifest_version": 3,
+  "name": "ViceTube for GTA VI",
+  "version": "0.1.1",
+  "description": "Play or queue YouTube videos on your TV in GTA VI (needs the ViceTube mod running).",
+  "permissions": ["contextMenus", "storage"],
+  "host_permissions": ["http://localhost:8742/*", "http://127.0.0.1:8742/*"],
+  "background": { "service_worker": "background.js" },
+  "content_scripts": [
+    {
+      "matches": ["https://www.youtube.com/*", "https://m.youtube.com/*"],
+      "js": ["youtube.js"],
+      "css": ["youtube.css"]
+    }
+  ],
+  "action": { "default_popup": "popup.html", "default_title": "ViceTube" },
+  "icons": { "128": "icon128.png" }
+}

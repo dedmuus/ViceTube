@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8">
+<style>
+  body { width: 280px; margin: 0; background: #0f0f0f; color: #f1f1f1; font: 14px/1.35 system-ui, "Segoe UI", sans-serif; }
+  .wrap { padding: 12px; }
+  h1 { font-size: 15px; margin: 0 0 10px; }
+  .t { font-weight: 600; }
+  .s { color: #aaa; font-size: 12px; margin: 3px 0 10px; }
+  button { background: #272727; color: #fff; border: 0; border-radius: 16px; padding: 7px 12px; font-weight: 600; cursor: pointer; }
+  a { color: #3ea6ff; display: inline-block; margin-top: 12px; }
+</style></head>
+<body><div class="wrap">
+  <h1>ViceTube · GTA VI TV</h1>
+  <div id="now" class="t">…</div>
+  <div id="state" class="s"></div>
+  <div><button id="pause">Pause</button> <button id="skip">Skip</button> <button id="stop">Stop</button></div>
+  <div style="margin-top:8px"><button id="vdown">🔉</button> <span id="vol" class="s"></span> <button id="vup">🔊</button></div>
+  <a href="http://localhost:8742/" target="_blank">Open the queue</a>
+</div>
+<script src="popup.js"></script>
+</body></html>
