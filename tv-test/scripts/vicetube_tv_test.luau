@@ -1,4 +1,4 @@
--- ViceTube TV test v0.30 (step 2 of the ViceTube plan).
+-- ViceTube TV test v0.31 (step 2 of the ViceTube plan).
 -- Finds TVs near you and tries to put a test picture on the TV's own screen.
 -- Everything it learns goes to vise.log, lines start with "[ViceTube]".
 --
@@ -136,7 +136,7 @@ local FRAME_NAME = "vicetube_frame"
 local FRAME_KEY = vise.mm3_64(FRAME_NAME)
 local video = { state = "none", why = "" }
 local card_row = 0
-local chan = { on = false, rt = 0, card = nil :: string?, tv = nil :: string?, tvs = {} :: { string }, tv_live = {} :: { [string]: boolean }, next_check = 0.0, lent = false, next_pick = 0.0, free_at = 0.0, logged = false, user_paused = false, tuned = true, flip = 0, flip_at = 0.0 }
+local chan = { on = false, rt = 0, card = nil :: string?, tv = nil :: string?, tvs = {} :: { string }, tv_live = {} :: { [string]: boolean }, next_check = 0.0, lent = false, next_pick = 0.0, free_at = 0.0, logged = false, user_paused = false, tuned = true, flip = 0, flip_at = 0.0, near = false }
 
 local MODES = {
     { mode = "ours", label = "our picture" },
@@ -916,6 +916,14 @@ local function room_tick()
     local flat = math.max(math.sqrt(dx * dx + dy * dy), 0.001)
     local pan = (dx * rx + dy * ry) / flat
     local front = (dx * fx + dy * fy) / flat
+    -- the TV buttons (D-pad) only work when you're by the TV
+    do
+        local okq, pq = call("PLAYER::PLAYER_PED_ID", "->h")
+        local okw, wx, wy, wz = call("ENTITY::GET_ENTITY_COORDS", "h,b->v3", pq, true)
+        if okq and okw and type(wx) == "number" then
+            chan.near = math.sqrt((tx - wx) ^ 2 + (ty - wy) ^ 2 + (tz - wz) ^ 2) <= 5.0
+        end
+    end
     local gain = if d <= 2.5 then 1.0 else 2.5 / d
     if d > 35 then gain = 0 end
     local dull = math.clamp((d - 3) / 15, 0, 1)
@@ -2003,9 +2011,8 @@ local font_wait = 0.0
 -- crashed the game once: keep the D-pad's script/menu actions away from the TV
 -- while watching (the phone's own button is left alone), and note which
 -- actions the D-pad shows up as, to find the TV's exact ones.
-local TV_GUARD = { "INPUT_SCRIPT_PAD_UP", "INPUT_SCRIPT_PAD_DOWN", "INPUT_SCRIPT_PAD_LEFT", "INPUT_SCRIPT_PAD_RIGHT",
-    "INPUT_FRONTEND_UP", "INPUT_FRONTEND_DOWN", "INPUT_GAME_MENU_UP", "INPUT_GAME_MENU_DOWN",
-    "INPUT_SCRIPT_RUP", "INPUT_SCRIPT_RLEFT" }
+-- (D-pad only: v0.30 also held back stick/face-button actions and you couldn't get up)
+local TV_GUARD = { "INPUT_SCRIPT_PAD_UP", "INPUT_SCRIPT_PAD_DOWN", "INPUT_SCRIPT_PAD_LEFT", "INPUT_SCRIPT_PAD_RIGHT" }
 local TV_GUARD_H: { { h: number, name: string } } = {}
 for _, n in ipairs(TV_GUARD) do table.insert(TV_GUARD_H, { h = vise.joaat(n), name = n }) end
 
@@ -2030,7 +2037,7 @@ local function app_tick(dt: number)
         app.pad_watch = want_pad
         pcall(vise.events.emit, "vicetube.pad_watch", { on = want_pad })
     end
-    if chan.on and chan.tuned and not app.open then tv_guard() end
+    if chan.on and chan.tuned and chan.near and not app.open then tv_guard() end
     icon_step()
     tile_step()
     if app.tile ~= nil then
@@ -2103,6 +2110,32 @@ local function app_tick(dt: number)
     glass_tick(dt)
 end
 
+-- The plugin turns the left stick into up/down/left/right too (for the app). By the TV
+-- only the D-pad counts: walking away must not change the volume or the channel.
+local MOVE_UD, MOVE_LR = vise.joaat("INPUT_MOVE_UD"), vise.joaat("INPUT_MOVE_LR")
+local function left_stick_pushed(): boolean
+    for _, a in ipairs({ MOVE_UD, MOVE_LR }) do
+        local ok, v = call("PAD::GET_CONTROL_NORMAL", "i32,u32->f32", 0, a)
+        if not (ok and type(v) == "number" and math.abs(v) > 0.3) then
+            ok, v = call("PAD::GET_CONTROL_UNBOUND_NORMAL", "i32,u32->f32", 0, a)
+        end
+        if ok and type(v) == "number" and math.abs(v) > 0.3 then
+            if not app.said["stick"] then
+                app.said["stick"] = true
+                log(string.format("tv: left stick seen (%.2f), not a TV button", v))
+            end
+            return true
+        end
+    end
+    -- walking = not using the TV
+    local okp, ped = call("PLAYER::PLAYER_PED_ID", "->h")
+    if okp then
+        local oks, sp = call("ENTITY::GET_ENTITY_SPEED", "h->f32", ped)
+        if oks and type(sp) == "number" and sp > 0.4 then return true end
+    end
+    return false
+end
+
 pcall(vise.events.on, "vicetube.pad", function(p: any)
     if type(p) ~= "table" then return end
     if not app.pad_seen then
@@ -2112,7 +2145,7 @@ pcall(vise.events.on, "vicetube.pad", function(p: any)
     if type(p.held) == "number" then app.pad_held = p.held end
     if type(p.btn) == "string" and app.open and not app.kb_open and #app.padq < 8 then
         table.insert(app.padq, p.btn)
-    elseif type(p.btn) == "string" and not app.open and chan.on then
+    elseif type(p.btn) == "string" and not app.open and chan.on and chan.near and not left_stick_pushed() then
         -- watching TV: D-pad up / down = ViceTube volume, left / right = change channel
         if (p.btn == "left" or p.btn == "right") and clock_ms >= chan.flip_at then
             chan.flip_at = clock_ms + 350 -- a held button repeats: one flip per press
@@ -2188,7 +2221,7 @@ vise.on_tick(function(dt: number)
         started = true
         local ok, r = call("HUD::GET_DEFAULT_SCRIPT_RENDERTARGET_RENDER_ID", "->i32")
         if ok and type(r) == "number" then default_rid = r end
-        log(string.format("loaded v0.30: %d models in list, default render id %d. NUMPAD1 look, NUMPAD5 near, NUMPAD4 old scan, NUMPAD2 screen test, NUMPAD3 ViceTube + YouTube test, NUMPAD9 ViceTube + clip, NUMPAD8 phone app, NUMPAD7 phone drawing way, NUMPAD6 single ways, NUMPAD0 stop", (if load_catalog() then MODEL_COUNT else 0), default_rid))
+        log(string.format("loaded v0.31: %d models in list, default render id %d. NUMPAD1 look, NUMPAD5 near, NUMPAD4 old scan, NUMPAD2 screen test, NUMPAD3 ViceTube + YouTube test, NUMPAD9 ViceTube + clip, NUMPAD8 phone app, NUMPAD7 phone drawing way, NUMPAD6 single ways, NUMPAD0 stop", (if load_catalog() then MODEL_COUNT else 0), default_rid))
     end
     local I = vise.input
     if I.just_pressed("NUMPAD1") then look() end
