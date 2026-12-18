@@ -39,12 +39,11 @@ middle of the TV screen.
              of your screen (one quick check)
   NUMPAD 5   list objects near you that have a
              screen (only if NUMPAD 1 hit a wall)
-  NUMPAD 3   try a way of drawing on the TV
-             press again for the next way
-             way 1 = our picture (black + colour bars)
-             way 2 = also TV sound to 0
-             way 3 = also TV sound off
-             NUMPAD 0 puts the TV back
+  NUMPAD 3   auto test: 10 tries, 4 seconds each.
+             The try number shows at the bottom.
+             Watch the TV, note which numbers
+             looked different. Press again to stop.
+  NUMPAD 6   single ways (not needed)
   NUMPAD 2   test picture on your screen (on / off)
   NUMPAD 4   old scan (not needed)
   NUMPAD 0   stop and clean up

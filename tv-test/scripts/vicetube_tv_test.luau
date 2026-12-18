@@ -1,4 +1,4 @@
--- ViceTube TV test v0.6 (step 2 of the ViceTube plan).
+-- ViceTube TV test v0.7 (step 2 of the ViceTube plan).
 -- Finds TVs near you and tries to put a test picture on the TV's own screen.
 -- Everything it learns goes to vise.log, lines start with "[ViceTube]".
 --
@@ -7,7 +7,8 @@
 --   NUMPAD5  list objects near you that have a screen (if NUMPAD1 hit a wall)
 --   NUMPAD4  old scan: search the prop list for TVs near you
 --   NUMPAD2  test picture on YOUR screen (checks drawing works at all)
---   NUMPAD3  try the next way of drawing on the found TV (1 of N), press again for the next
+--   NUMPAD3  auto test: 10 tries on the found TV, 4 s each (press again to stop)
+--   NUMPAD6  single ways, one per press
 --   NUMPAD0  stop all tests and clean up
 --
 -- Safe to delete at any time. It changes nothing saved in your game.
@@ -121,6 +122,8 @@ local ways: { { label: string, id: number, screen: Screen, skip: boolean, mode: 
 local skipped: { [string]: boolean } = {} -- entities whose default screen we turned off
 local sound_changed: { [string]: string } = {}
 local our_pic: string? = nil
+local show = { on = false, i = 0, started = 0.0, own = 0 }
+local clock_ms = 0.0 -- game time from the tick's dt
 
 local MODES = {
     { mode = "ours", label = "our picture" },
@@ -572,6 +575,8 @@ end
 
 local function stop_all()
     tv_way = 0
+    show.on = false
+    show.own = 0
     unskip_all()
     screen_test = false
     for _, id in allocated do
@@ -597,18 +602,124 @@ local function stop_all()
     say("stopped and cleaned up")
 end
 
+
+------------------------------------------------------------------------
+-- Auto test: NUMPAD3 runs every try on its own, 4 s each
+------------------------------------------------------------------------
+type Try = { skip: boolean, target: string, draw: string, order: number }
+local TRIES: { Try } = {
+    { skip = false, target = "tv", draw = "none", order = 7 },  -- 1 normal TV
+    { skip = true, target = "tv", draw = "none", order = 7 },   -- 2 game picture off, nothing drawn
+    { skip = false, target = "tv", draw = "ours", order = 7 },  -- 3 our bars
+    { skip = true, target = "tv", draw = "ours", order = 7 },   -- 4 game off + our bars
+    { skip = true, target = "tv", draw = "wall", order = 7 },   -- 5 game off + game wallpaper
+    { skip = false, target = "tv", draw = "wall", order = 7 },  -- 6 game wallpaper
+    { skip = true, target = "tv", draw = "ours", order = 1 },   -- 7 game off + our bars, early draw
+    { skip = false, target = "own", draw = "ours", order = 7 }, -- 8 our own screen on the TV + bars
+    { skip = true, target = "own", draw = "ours", order = 7 },  -- 9 same, game off
+    { skip = true, target = "own", draw = "wall", order = 7 },  -- 10 same, wallpaper
+}
+local TRY_MS = 4000
+
+local function show_ent(): string?
+    for _, sc in screens do
+        if sc.entity then return sc.entity end
+    end
+    return nil
+end
+
+local function show_rid(): number
+    for _, sc in screens do
+        for _, id in sc.ids do
+            return id
+        end
+    end
+    return 0
+end
+
+local function show_begin_try()
+    local t = TRIES[show.i]
+    local ent = show_ent() :: string
+    unskip_all()
+    if t.skip then set_skip(ent, true) end
+    if t.target == "own" and show.own == 0 then
+        local oka, id = call("GRAPHICS::_ALLOCATE_RENDER_TARGET", "i32,i32,i32,b->i32", 512, 512, 0x1C, false)
+        log("allocate render target: " .. (oka and tostring(id) or "err"))
+        if oka and type(id) == "number" and id > 0 then
+            show.own = id
+            allocated[#allocated + 1] = id
+            local oku, r = call("GRAPHICS::_UPDATE_RENDER_TARGET_ON_ENTITY", "h,i32,i32->i32", ent, 0, id)
+            log("bind our render target to the TV: " .. (oku and tostring(r) or "err"))
+        end
+    end
+    log(string.format("try %d: game picture %s, draw %s on %s, order %d", show.i,
+        t.skip and "off" or "on", t.draw, t.target, t.order))
+    pcall(vise.subtitle.show, string.format("ViceTube try %d of %d", show.i, #TRIES), TRY_MS - 200)
+end
+
+local function show_start()
+    if show_ent() == nil or show_rid() <= 0 then
+        say("face the TV and press NUMPAD1 first")
+        return
+    end
+    tv_way = 0
+    make_our_picture()
+    show.on, show.i, show.started = true, 1, clock_ms
+    show_begin_try()
+end
+
+local function show_end()
+    show.on = false
+    unskip_all()
+    for _, id in allocated do
+        call("GRAPHICS::_DEALLOCATE_RENDER_TARGET", "i32->", id)
+    end
+    allocated = {}
+    show.own = 0
+    say("tries done. Tell Claude which try numbers looked different")
+end
+
+local function show_tick()
+    local now = clock_ms
+    if now - show.started >= TRY_MS then
+        show.i += 1
+        show.started = now
+        if show.i > #TRIES then
+            show_end()
+            return
+        end
+        show_begin_try()
+    end
+    local t = TRIES[show.i]
+    if t.draw == "none" then return end
+    local rid = if t.target == "own" then show.own else show_rid()
+    if rid <= 0 then return end
+    call("GRAPHICS::SET_SCRIPT_GFX_DRAW_ORDER", "i32->", t.order)
+    call("HUD::SET_TEXT_RENDER_ID", "i32->", rid)
+    if t.draw == "ours" then
+        draw_ours(0.5, 0.5, 1.0, 1.0, false)
+    else
+        if vise.gameui.texture_set(STOCK_PIC) then
+            draw_full(STOCK_PIC, STOCK_PIC)
+        end
+    end
+    call("HUD::SET_TEXT_RENDER_ID", "i32->", default_rid)
+    call("GRAPHICS::SET_SCRIPT_GFX_DRAW_ORDER", "i32->", 4)
+end
+
 ------------------------------------------------------------------------
 -- Tick
 ------------------------------------------------------------------------
 local started = false
-vise.on_tick(function()
+vise.on_tick(function(dt: number)
+    clock_ms += (dt or 0) * 1000
     flush_log()
     if not N.available() then return end
     if not started then
         started = true
         local ok, r = call("HUD::GET_DEFAULT_SCRIPT_RENDERTARGET_RENDER_ID", "->i32")
         if ok and type(r) == "number" then default_rid = r end
-        log(string.format("loaded v0.6: %d models in list, default render id %d. NUMPAD1 look, NUMPAD5 near, NUMPAD4 old scan, NUMPAD2 screen test, NUMPAD3 TV test, NUMPAD0 stop", (if load_catalog() then MODEL_COUNT else 0), default_rid))
+        log(string.format("loaded v0.7: %d models in list, default render id %d. NUMPAD1 look, NUMPAD5 near, NUMPAD4 old scan, NUMPAD2 screen test, NUMPAD3 auto TV test, NUMPAD6 single ways, NUMPAD0 stop", (if load_catalog() then MODEL_COUNT else 0), default_rid))
     end
     local I = vise.input
     if I.just_pressed("NUMPAD1") then look() end
@@ -620,10 +731,12 @@ vise.on_tick(function()
         if screen_test then make_our_picture() end
         say(screen_test and "screen test ON: you should see 1 to 3 pictures in the middle" or "screen test off")
     end
-    if I.just_pressed("NUMPAD3") then next_way() end
+    if I.just_pressed("NUMPAD3") then if show.on then show_end() else show_start() end end
+    if I.just_pressed("NUMPAD6") then next_way() end
     if I.just_pressed("NUMPAD0") then stop_all() end
 
     if scan.active then scan_tick() end
     if screen_test then screen_test_tick() end
     if tv_way > 0 then tv_tick() end
+    if show.on then show_tick() end
 end)
