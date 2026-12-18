@@ -39,7 +39,7 @@ middle of the TV screen.
              of your screen (one quick check)
   NUMPAD 5   list objects near you that have a
              screen (only if NUMPAD 1 hit a wall)
-  NUMPAD 3   auto test: 10 tries, 4 seconds each.
+  NUMPAD 3   auto test: 8 tries, 4 seconds each.
              The try number shows at the bottom.
              Watch the TV, note which numbers
              looked different. Press again to stop.

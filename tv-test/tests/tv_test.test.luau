@@ -102,7 +102,7 @@ T.test("look finds a TV, then ways turn the game picture off and back on", funct
     T.logged("stopped and cleaned up")
 end)
 
-T.test("auto test runs 10 tries and cleans up", function()
+T.test("auto test runs its tries and cleans up", function()
     player()
     T.fake("GRAPHICS::_GET_RENDERTARGET_NUM_OF_MODEL", "u32", 1)
     T.fake("ENTITY::PIN_CLOSEST_MAP_ENTITY", "i32", 5)

@@ -1,4 +1,4 @@
--- ViceTube TV test v0.7 (step 2 of the ViceTube plan).
+-- ViceTube TV test v0.8 (step 2 of the ViceTube plan).
 -- Finds TVs near you and tries to put a test picture on the TV's own screen.
 -- Everything it learns goes to vise.log, lines start with "[ViceTube]".
 --
@@ -7,7 +7,7 @@
 --   NUMPAD5  list objects near you that have a screen (if NUMPAD1 hit a wall)
 --   NUMPAD4  old scan: search the prop list for TVs near you
 --   NUMPAD2  test picture on YOUR screen (checks drawing works at all)
---   NUMPAD3  auto test: 10 tries on the found TV, 4 s each (press again to stop)
+--   NUMPAD3  auto test: 8 tries on the found TV, 4 s each (press again to stop)
 --   NUMPAD6  single ways, one per press
 --   NUMPAD0  stop all tests and clean up
 --
@@ -122,7 +122,7 @@ local ways: { { label: string, id: number, screen: Screen, skip: boolean, mode: 
 local skipped: { [string]: boolean } = {} -- entities whose default screen we turned off
 local sound_changed: { [string]: string } = {}
 local our_pic: string? = nil
-local show = { on = false, i = 0, started = 0.0, own = 0 }
+local show = { on = false, i = 0, started = 0.0, own = 0, own_q = 0 }
 local clock_ms = 0.0 -- game time from the tick's dt
 
 local MODES = {
@@ -606,18 +606,18 @@ end
 ------------------------------------------------------------------------
 -- Auto test: NUMPAD3 runs every try on its own, 4 s each
 ------------------------------------------------------------------------
-type Try = { skip: boolean, target: string, draw: string, order: number }
+type Try = { skip: boolean, target: string, draw: string, order: number, keep: boolean? }
+-- v0.7 showed: our own render target bound to the TV makes it black (try 8).
+-- Now: get our drawing INTO that render target.
 local TRIES: { Try } = {
-    { skip = false, target = "tv", draw = "none", order = 7 },  -- 1 normal TV
-    { skip = true, target = "tv", draw = "none", order = 7 },   -- 2 game picture off, nothing drawn
-    { skip = false, target = "tv", draw = "ours", order = 7 },  -- 3 our bars
-    { skip = true, target = "tv", draw = "ours", order = 7 },   -- 4 game off + our bars
-    { skip = true, target = "tv", draw = "wall", order = 7 },   -- 5 game off + game wallpaper
-    { skip = false, target = "tv", draw = "wall", order = 7 },  -- 6 game wallpaper
-    { skip = true, target = "tv", draw = "ours", order = 1 },   -- 7 game off + our bars, early draw
-    { skip = false, target = "own", draw = "ours", order = 7 }, -- 8 our own screen on the TV + bars
-    { skip = true, target = "own", draw = "ours", order = 7 },  -- 9 same, game off
-    { skip = true, target = "own", draw = "wall", order = 7 },  -- 10 same, wallpaper
+    { skip = false, target = "own", draw = "ours", order = 7 },              -- 1 like try 8 before
+    { skip = false, target = "own_q", draw = "ours", order = 7 },            -- 2 the TV's render id after binding
+    { skip = false, target = "own_q", draw = "wall", order = 7 },            -- 3 same, game wallpaper
+    { skip = false, target = "own", draw = "wall", order = 7 },              -- 4 our id, game wallpaper
+    { skip = false, target = "own", draw = "ours", order = 7, keep = true }, -- 5 render id left on for the frame
+    { skip = false, target = "own_q", draw = "ours", order = 7, keep = true }, -- 6 same, TV's id
+    { skip = false, target = "own", draw = "ours", order = 0 },              -- 7 earliest draw order
+    { skip = false, target = "own", draw = "both", order = 4 },              -- 8 both pictures, normal order
 }
 local TRY_MS = 4000
 
@@ -642,7 +642,7 @@ local function show_begin_try()
     local ent = show_ent() :: string
     unskip_all()
     if t.skip then set_skip(ent, true) end
-    if t.target == "own" and show.own == 0 then
+    if t.target ~= "tv" and show.own == 0 then
         local oka, id = call("GRAPHICS::_ALLOCATE_RENDER_TARGET", "i32,i32,i32,b->i32", 512, 512, 0x1C, false)
         log("allocate render target: " .. (oka and tostring(id) or "err"))
         if oka and type(id) == "number" and id > 0 then
@@ -650,6 +650,9 @@ local function show_begin_try()
             allocated[#allocated + 1] = id
             local oku, r = call("GRAPHICS::_UPDATE_RENDER_TARGET_ON_ENTITY", "h,i32,i32->i32", ent, 0, id)
             log("bind our render target to the TV: " .. (oku and tostring(r) or "err"))
+            local okq, q = call("HUD::_GET_ENTITY_RENDER_TARGET_ID", "h,i32->i32", ent, 0)
+            log("TV render id after binding: " .. (okq and tostring(q) or "err"))
+            if okq and type(q) == "number" and q > 0 then show.own_q = q end
         end
     end
     log(string.format("try %d: game picture %s, draw %s on %s, order %d", show.i,
@@ -676,6 +679,9 @@ local function show_end()
     end
     allocated = {}
     show.own = 0
+    show.own_q = 0
+    call("HUD::SET_TEXT_RENDER_ID", "i32->", default_rid)
+    call("GRAPHICS::SET_SCRIPT_GFX_DRAW_ORDER", "i32->", 4)
     say("tries done. Tell Claude which try numbers looked different")
 end
 
@@ -692,19 +698,22 @@ local function show_tick()
     end
     local t = TRIES[show.i]
     if t.draw == "none" then return end
-    local rid = if t.target == "own" then show.own else show_rid()
+    local rid = if t.target == "own" then show.own elseif t.target == "own_q" then show.own_q else show_rid()
     if rid <= 0 then return end
     call("GRAPHICS::SET_SCRIPT_GFX_DRAW_ORDER", "i32->", t.order)
     call("HUD::SET_TEXT_RENDER_ID", "i32->", rid)
-    if t.draw == "ours" then
+    if t.draw == "ours" or t.draw == "both" then
         draw_ours(0.5, 0.5, 1.0, 1.0, false)
-    else
+    end
+    if t.draw == "wall" or t.draw == "both" then
         if vise.gameui.texture_set(STOCK_PIC) then
             draw_full(STOCK_PIC, STOCK_PIC)
         end
     end
-    call("HUD::SET_TEXT_RENDER_ID", "i32->", default_rid)
-    call("GRAPHICS::SET_SCRIPT_GFX_DRAW_ORDER", "i32->", 4)
+    if not t.keep then
+        call("HUD::SET_TEXT_RENDER_ID", "i32->", default_rid)
+        call("GRAPHICS::SET_SCRIPT_GFX_DRAW_ORDER", "i32->", 4)
+    end
 end
 
 ------------------------------------------------------------------------
@@ -719,7 +728,7 @@ vise.on_tick(function(dt: number)
         started = true
         local ok, r = call("HUD::GET_DEFAULT_SCRIPT_RENDERTARGET_RENDER_ID", "->i32")
         if ok and type(r) == "number" then default_rid = r end
-        log(string.format("loaded v0.7: %d models in list, default render id %d. NUMPAD1 look, NUMPAD5 near, NUMPAD4 old scan, NUMPAD2 screen test, NUMPAD3 auto TV test, NUMPAD6 single ways, NUMPAD0 stop", (if load_catalog() then MODEL_COUNT else 0), default_rid))
+        log(string.format("loaded v0.8: %d models in list, default render id %d. NUMPAD1 look, NUMPAD5 near, NUMPAD4 old scan, NUMPAD2 screen test, NUMPAD3 auto TV test, NUMPAD6 single ways, NUMPAD0 stop", (if load_catalog() then MODEL_COUNT else 0), default_rid))
     end
     local I = vise.input
     if I.just_pressed("NUMPAD1") then look() end
