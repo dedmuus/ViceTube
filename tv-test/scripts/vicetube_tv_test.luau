@@ -1,4 +1,4 @@
--- ViceTube TV test v0.3 (step 2 of the ViceTube plan).
+-- ViceTube TV test v0.4 (step 2 of the ViceTube plan).
 -- Finds TVs near you and tries to put a test picture on the TV's own screen.
 -- Everything it learns goes to vise.log, lines start with "[ViceTube]".
 --
@@ -112,8 +112,24 @@ local pending: { PendingPin } = {}
 local allocated: { number } = {}
 local screen_test = false
 local tv_way = 0 -- 0 = off
-local ways: { { label: string, id: number, screen: Screen } } = {}
+local ways: { { label: string, id: number, screen: Screen, skip: boolean } } = {}
+local skipped: { [string]: boolean } = {} -- entities whose default screen we turned off
 local our_pic: string? = nil
+
+local function rebuild_ways()
+    ways = {}
+    for _, sc in screens do
+        for label, id in sc.ids do
+            ways[#ways + 1] = { label = sc.name .. " " .. label, id = id, screen = sc, skip = false }
+            if sc.entity then
+                ways[#ways + 1] = { label = sc.name .. " " .. label .. " + game picture off", id = id, screen = sc, skip = true }
+            end
+        end
+        if sc.entity then
+            ways[#ways + 1] = { label = sc.name .. " own render target + game picture off", id = -1, screen = sc, skip = true }
+        end
+    end
+end
 
 ------------------------------------------------------------------------
 -- Scan
@@ -225,16 +241,7 @@ end
 
 local function finish_scan()
     scan.active = false
-    -- Build the list of ways to try on the TV.
-    ways = {}
-    for _, sc in screens do
-        for label, id in sc.ids do
-            ways[#ways + 1] = { label = sc.name .. " " .. label, id = id, screen = sc }
-        end
-        if sc.entity then
-            ways[#ways + 1] = { label = sc.name .. " own render target", id = -1, screen = sc }
-        end
-    end
+    rebuild_ways()
     local names = {}
     for _, i in scan.rt_models do names[#names + 1] = NAMES[i] or "?" end
     log("models with screens: " .. table.concat(names, ", "))
@@ -260,18 +267,6 @@ end
 -- Look: one invisible line from the camera, straight ahead
 ------------------------------------------------------------------------
 local LOOK_DISTANCE = 15.0
-
-local function rebuild_ways()
-    ways = {}
-    for _, sc in screens do
-        for label, id in sc.ids do
-            ways[#ways + 1] = { label = sc.name .. " " .. label, id = id, screen = sc }
-        end
-        if sc.entity then
-            ways[#ways + 1] = { label = sc.name .. " own render target", id = -1, screen = sc }
-        end
-    end
-end
 
 -- Logs an entity and, if its model has screens, adds it as a TV to try.
 local function check_entity(ent: string, why: string): boolean
@@ -437,6 +432,20 @@ local function draw_full(pic: string, group: string)
         0.5, 0.5, 1.0, 1.0, 0.0, 255, 255, 255, 255, 0.0, 0.0, 1.0, 1.0)
 end
 
+-- Our picture is a dictionary: try it as a single picture and as dictionary + texture name.
+local our_ready: boolean? = nil
+local function draw_ours(cx: number, cy: number, w: number, h: number)
+    if not our_pic then return end
+    local pic = our_pic :: string
+    local ok, ready = pcall(vise.gameui.texture_set, pic)
+    our_ready = ok and ready == true
+    call("GRAPHICS::_DRAW_SPRITE_WITH_UV", SPRITE_SIG, pic, pic,
+        cx - w / 4, cy, w / 2, h, 0.0, 255, 255, 255, 255, 0.0, 0.0, 1.0, 1.0)
+    local th = string.format("0x%016X", vise.joaat("vicetube_tv_test"))
+    call("GRAPHICS::_DRAW_SPRITE_WITH_UV", SPRITE_SIG, th, pic,
+        cx + w / 4, cy, w / 2, h, 0.0, 255, 255, 255, 255, 0.0, 0.0, 1.0, 1.0)
+end
+
 local logged_draw = false
 local function screen_test_tick()
     local ready = vise.gameui.texture_set(STOCK_PIC)
@@ -444,24 +453,17 @@ local function screen_test_tick()
         call("GRAPHICS::_DRAW_SPRITE_WITH_UV", SPRITE_SIG, STOCK_PIC, STOCK_PIC,
             0.30, 0.5, 0.12, 0.40, 0.0, 255, 255, 255, 255, 0.0, 0.0, 1.0, 1.0)
     end
-    if our_pic then
-        local pic = our_pic :: string
-        -- left: picture key as both; right: texture name hash inside our dictionary
-        call("GRAPHICS::_DRAW_SPRITE_WITH_UV", SPRITE_SIG, pic, pic,
-            0.55, 0.5, 0.12, 0.2, 0.0, 255, 255, 255, 255, 0.0, 0.0, 1.0, 1.0)
-        local th = string.format("0x%016X", vise.joaat("vicetube_tv_test"))
-        call("GRAPHICS::_DRAW_SPRITE_WITH_UV", SPRITE_SIG, th, pic,
-            0.72, 0.5, 0.12, 0.2, 0.0, 255, 255, 255, 255, 0.0, 0.0, 1.0, 1.0)
-    end
+    draw_ours(0.62, 0.5, 0.3, 0.2)
     if not logged_draw then
         logged_draw = true
-        log("screen test: stock picture ready=" .. tostring(ready))
+        log("screen test: stock picture ready=" .. tostring(ready) .. ", our picture ready=" .. tostring(our_ready))
     end
 end
 
 local default_rid = 0
 local own_rt: { [Screen]: number } = {}
 
+local logged_way = 0
 local function tv_tick()
     local w = ways[tv_way]
     if not w then return end
@@ -486,14 +488,32 @@ local function tv_tick()
             end
         end
     end
+    call("GRAPHICS::SET_SCRIPT_GFX_DRAW_ORDER", "i32->", 7) -- draw late
     call("HUD::SET_TEXT_RENDER_ID", "i32->", rid)
     local stock_ready = vise.gameui.texture_set(STOCK_PIC)
-    if our_pic then
-        draw_full(our_pic :: string, our_pic :: string)
-    elseif stock_ready then
-        draw_full(STOCK_PIC, STOCK_PIC)
+    if stock_ready then
+        draw_full(STOCK_PIC, STOCK_PIC) -- phone wallpaper over the whole TV
     end
+    draw_ours(0.5, 0.5, 0.8, 0.5) -- colour bars in the middle
     call("HUD::SET_TEXT_RENDER_ID", "i32->", default_rid)
+    call("GRAPHICS::SET_SCRIPT_GFX_DRAW_ORDER", "i32->", 4)
+    if logged_way ~= tv_way then
+        logged_way = tv_way
+        log(string.format("way %d drawing on render id %d: wallpaper ready=%s, our picture ready=%s",
+            tv_way, rid, tostring(stock_ready), tostring(our_ready)))
+    end
+end
+
+local function set_skip(ent: string, on: boolean)
+    local ok, err = call("GRAPHICS::_SKIP_DEFAULT_RENDER_TARGET_ON_ENTITY", "h,b->", ent, on)
+    log(string.format("game picture %s on %s: %s", on and "off" or "back on", hex(ent), ok and "ok" or tostring(err)))
+    skipped[ent] = if on then true else nil
+end
+
+local function unskip_all()
+    for ent in skipped do
+        set_skip(ent, false)
+    end
 end
 
 local function next_way()
@@ -506,12 +526,17 @@ local function next_way()
         tv_way = 1
     end
     make_our_picture()
+    unskip_all()
     local w = ways[tv_way]
+    if w.skip and w.screen.entity then
+        set_skip(w.screen.entity :: string, true)
+    end
     say(string.format("way %d of %d: %s (id %d). Look at the TV!", tv_way, #ways, w.label, w.id))
 end
 
 local function stop_all()
     tv_way = 0
+    unskip_all()
     screen_test = false
     for _, id in allocated do
         call("GRAPHICS::_DEALLOCATE_RENDER_TARGET", "i32->", id)
@@ -546,7 +571,7 @@ vise.on_tick(function()
         started = true
         local ok, r = call("HUD::GET_DEFAULT_SCRIPT_RENDERTARGET_RENDER_ID", "->i32")
         if ok and type(r) == "number" then default_rid = r end
-        log(string.format("loaded v0.3: %d models in list, default render id %d. NUMPAD1 look, NUMPAD5 near, NUMPAD4 old scan, NUMPAD2 screen test, NUMPAD3 TV test, NUMPAD0 stop", (if load_catalog() then MODEL_COUNT else 0), default_rid))
+        log(string.format("loaded v0.4: %d models in list, default render id %d. NUMPAD1 look, NUMPAD5 near, NUMPAD4 old scan, NUMPAD2 screen test, NUMPAD3 TV test, NUMPAD0 stop", (if load_catalog() then MODEL_COUNT else 0), default_rid))
     end
     local I = vise.input
     if I.just_pressed("NUMPAD1") then look() end

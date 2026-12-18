@@ -41,6 +41,8 @@ middle of the TV screen.
              screen (only if NUMPAD 1 hit a wall)
   NUMPAD 3   try a way of drawing on the TV
              press again for the next way
+             (some ways turn the game's TV picture
+             off for a moment; NUMPAD 0 turns it back)
   NUMPAD 2   test picture on your screen (on / off)
   NUMPAD 4   old scan (not needed)
   NUMPAD 0   stop and clean up
