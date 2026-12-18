@@ -1,4 +1,4 @@
--- ViceTube TV test v0.25 (step 2 of the ViceTube plan).
+-- ViceTube TV test v0.26 (step 2 of the ViceTube plan).
 -- Finds TVs near you and tries to put a test picture on the TV's own screen.
 -- Everything it learns goes to vise.log, lines start with "[ViceTube]".
 --
@@ -136,7 +136,7 @@ local FRAME_NAME = "vicetube_frame"
 local FRAME_KEY = vise.mm3_64(FRAME_NAME)
 local video = { state = "none", why = "" }
 local card_row = 0
-local chan = { on = false, rt = 0, card = nil :: string?, tv = nil :: string?, tvs = {} :: { string }, next_pick = 0.0, free_at = 0.0, logged = false, user_paused = false }
+local chan = { on = false, rt = 0, card = nil :: string?, tv = nil :: string?, tvs = {} :: { string }, lent = false, next_pick = 0.0, free_at = 0.0, logged = false, user_paused = false }
 
 local MODES = {
     { mode = "ours", label = "our picture" },
@@ -1071,6 +1071,17 @@ local function chan_on(src: any)
     say("ViceTube channel ON. NUMPAD3 again = normal TV. NUMPAD + / - = brightness")
 end
 
+-- The game gives us one screen. While the phone app is open it has it, and the
+-- TVs get it back when the app closes (the video and sound keep going).
+local function chan_lend(on: boolean)
+    if chan.lent == on then return end
+    chan.lent = on
+    for _, tv in ipairs(chan.tvs) do
+        call("GRAPHICS::_UPDATE_RENDER_TARGET_ON_ENTITY", "h,i32,i32->i32", tv, 0, if on then -1 else chan.rt)
+    end
+    log(if on then "channel: lent the screen to the phone app" else "channel: the TVs have the screen again")
+end
+
 local function chan_off(free: boolean)
     local tvs = chan.tvs
     if #tvs == 0 and chan.tv then tvs = { chan.tv :: string } end
@@ -1082,6 +1093,7 @@ local function chan_off(free: boolean)
         log("channel: give the TV its own screen back: " .. (okr and "ok" or tostring(err)))
     end
     chan.on = false
+    chan.lent = false
     chan.tv = nil
     chan.tvs = {}
     resume_binks()
@@ -1103,7 +1115,7 @@ local function chan_tick()
         end
         chan.rt, chan.free_at = 0, 0
     end
-    if not chan.on or chan.card == nil then return end
+    if not chan.on or chan.card == nil or chan.lent then return end
     local key = chan.card :: string
     call("GRAPHICS::SET_SCRIPT_GFX_DRAW_ORDER", "i32->", 4)
     call("HUD::SET_TEXT_RENDER_ID", "i32->", chan.rt)
@@ -1355,6 +1367,8 @@ local function cast(item: any)
     end
     if chan.on then
         app_status("Casting to your TV")
+        -- the TVs need our one screen: close the app (the phone goes back to its home screen)
+        if glass_own() == chan.rt then app_close() end
     else
         app.now = nil
         app_status("No TV in this room. Look at it once, then Cast.")
@@ -1654,11 +1668,9 @@ end
 
 -- Finds the phone and the render id to draw into. Returns false while not ready.
 local function glass_ready(dt: number): boolean
-    if glass.shared and chan.on then
-        -- one screen only and the TV has it: the phone shows its own picture while casting
-        glass_unbind()
-        glass_say("shared", "app: the TV has the only screen, the phone shows its own while casting")
-        return false
+    if glass.shared and chan.on and not chan.lent then
+        -- one screen only: the phone app borrows it from the TVs while it is open
+        chan_lend(true)
     end
     glass.find_wait -= dt
     if glass.phone == nil or glass.find_wait <= 0 then
@@ -1721,6 +1733,7 @@ end
 
 local function glass_close()
     glass_unbind()
+    if chan.lent then chan_lend(false) end
     glass.phone = nil
     glass.rid = 0
 end
@@ -2029,7 +2042,7 @@ vise.on_tick(function(dt: number)
         started = true
         local ok, r = call("HUD::GET_DEFAULT_SCRIPT_RENDERTARGET_RENDER_ID", "->i32")
         if ok and type(r) == "number" then default_rid = r end
-        log(string.format("loaded v0.25: %d models in list, default render id %d. NUMPAD1 look, NUMPAD5 near, NUMPAD4 old scan, NUMPAD2 screen test, NUMPAD3 ViceTube + YouTube test, NUMPAD9 ViceTube + clip, NUMPAD8 phone app, NUMPAD7 phone drawing way, NUMPAD6 single ways, NUMPAD0 stop", (if load_catalog() then MODEL_COUNT else 0), default_rid))
+        log(string.format("loaded v0.26: %d models in list, default render id %d. NUMPAD1 look, NUMPAD5 near, NUMPAD4 old scan, NUMPAD2 screen test, NUMPAD3 ViceTube + YouTube test, NUMPAD9 ViceTube + clip, NUMPAD8 phone app, NUMPAD7 phone drawing way, NUMPAD6 single ways, NUMPAD0 stop", (if load_catalog() then MODEL_COUNT else 0), default_rid))
     end
     local I = vise.input
     if I.just_pressed("NUMPAD1") then look() end
