@@ -35,18 +35,14 @@ Go to your Y apartment. Sit on the couch.
 Turn the TV on. Point the camera at the
 middle of the TV screen.
 
-  NUMPAD 1   look: checks what is in the middle
-             of your screen (one quick check)
-  NUMPAD 5   list objects near you that have a
-             screen (only if NUMPAD 1 hit a wall)
-  NUMPAD 3   auto test: 8 tries, 4 seconds each.
-             The try number shows at the bottom.
-             Watch the TV, note which numbers
-             looked different. Press again to stop.
-  NUMPAD 6   single ways (not needed)
-  NUMPAD 2   test picture on your screen (on / off)
-  NUMPAD 4   old scan (not needed)
+  NUMPAD 3   ViceTube channel on / off.
+             Face the TV first (TV on).
+             It finds the TV by itself.
   NUMPAD 0   stop and clean up
+
+  Older test keys (not needed):
+  NUMPAD 1 look, NUMPAD 5 near, NUMPAD 7 auto test,
+  NUMPAD 6 single ways, NUMPAD 2 screen test, NUMPAD 4 old scan
 
 Messages show at the bottom of the screen.
 

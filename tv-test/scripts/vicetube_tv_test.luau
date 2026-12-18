@@ -1,4 +1,4 @@
--- ViceTube TV test v0.8 (step 2 of the ViceTube plan).
+-- ViceTube TV test v0.9 (step 2 of the ViceTube plan).
 -- Finds TVs near you and tries to put a test picture on the TV's own screen.
 -- Everything it learns goes to vise.log, lines start with "[ViceTube]".
 --
@@ -7,7 +7,8 @@
 --   NUMPAD5  list objects near you that have a screen (if NUMPAD1 hit a wall)
 --   NUMPAD4  old scan: search the prop list for TVs near you
 --   NUMPAD2  test picture on YOUR screen (checks drawing works at all)
---   NUMPAD3  auto test: 8 tries on the found TV, 4 s each (press again to stop)
+--   NUMPAD3  ViceTube channel on/off (finds the TV in front of you)
+--   NUMPAD7  auto test: 8 tries on the found TV, 4 s each (press again to stop)
 --   NUMPAD6  single ways, one per press
 --   NUMPAD0  stop all tests and clean up
 --
@@ -124,6 +125,11 @@ local sound_changed: { [string]: string } = {}
 local our_pic: string? = nil
 local show = { on = false, i = 0, started = 0.0, own = 0, own_q = 0 }
 local clock_ms = 0.0 -- game time from the tick's dt
+local CARD_NAME = "vicetube_card"
+local CARD_W, CARD_H = 320, 180
+local card_buf: buffer? = nil
+local card_row = 0
+local chan = { on = false, rt = 0, card = nil :: string?, tv = nil :: string?, free_at = 0.0, logged = false }
 
 local MODES = {
     { mode = "ours", label = "our picture" },
@@ -574,6 +580,7 @@ local function next_way()
 end
 
 local function stop_all()
+    if chan.on then chan_off(true) elseif chan.rt ~= 0 and chan.free_at == 0 then chan.free_at = clock_ms + 1000 end
     tv_way = 0
     show.on = false
     show.own = 0
@@ -598,6 +605,11 @@ local function stop_all()
         vise.gameui.picture_release(our_pic :: string)
         our_pic = nil
         our_ready = nil
+    end
+    if chan.card then
+        vise.gameui.picture_release(chan.card :: string)
+        chan.card = nil
+        card_row = 0
     end
     say("stopped and cleaned up")
 end
@@ -674,6 +686,10 @@ end
 local function show_end()
     show.on = false
     unskip_all()
+    local ent = show_ent()
+    if show.own ~= 0 and ent then
+        call("GRAPHICS::_REMOVE_PER_ENTITY_RENDER_TARGET", "h->", ent)
+    end
     for _, id in allocated do
         call("GRAPHICS::_DEALLOCATE_RENDER_TARGET", "i32->", id)
     end
@@ -716,6 +732,123 @@ local function show_tick()
     end
 end
 
+
+------------------------------------------------------------------------
+-- ViceTube channel: NUMPAD3 switches the TV to our own screen and back
+-- (the try-8 way: our render target on the TV, drawn at draw order 4)
+------------------------------------------------------------------------
+
+-- Built a few rows per tick (a script may only do so much work in one tick).
+local function card_step()
+    if chan.card or card_row >= CARD_H then return end
+    if card_buf == nil then card_buf = buffer.create(CARD_W * CARD_H * 4) end
+    local buf = card_buf :: buffer
+    local cx, cy = CARD_W / 2, CARD_H / 2
+    local last = math.min(card_row + 8, CARD_H) - 1
+    for y = card_row, last do
+        local by = math.abs(y - cy)
+        for x = 0, CARD_W - 1 do
+            local r, g, b
+            -- dark background with a soft glow in the middle
+            local d = math.sqrt((x - cx) ^ 2 + (y - cy) ^ 2) / CARD_W
+            local v = math.floor(30 - 22 * math.min(d * 2, 1))
+            r, g, b = v, v, v
+            -- red rounded play button, 80 x 56, with a white triangle
+            local bx = math.abs(x - cx)
+            if bx <= 40 and by <= 28 then
+                local inside = true
+                if bx > 28 and by > 16 then
+                    inside = (bx - 28) ^ 2 + (by - 16) ^ 2 <= 144
+                end
+                if inside then
+                    r, g, b = 230, 30, 40
+                    local tx = x - (cx - 10)
+                    if tx >= 0 and tx <= 24 and by <= 14 - tx * 14 / 24 then
+                        r, g, b = 255, 255, 255
+                    end
+                end
+            end
+            -- thin progress bar near the bottom
+            if y >= CARD_H - 14 and y <= CARD_H - 12 and x >= 16 and x <= CARD_W - 16 then
+                if x <= 16 + (CARD_W - 32) * 0.3 then r, g, b = 230, 30, 40 else r, g, b = 90, 90, 90 end
+            end
+            buffer.writeu32(buf, (y * CARD_W + x) * 4, 0xFF000000 + b * 0x10000 + g * 0x100 + r)
+        end
+    end
+    card_row = last + 1
+    if card_row >= CARD_H then
+        local key, why = vise.gameui.picture_rgba(CARD_NAME, CARD_W, CARD_H, buf)
+        if type(key) == "string" then
+            chan.card = key
+            log("channel card key=" .. key)
+        else
+            log("channel card failed: " .. tostring(why))
+        end
+        card_buf = nil
+    end
+end
+
+local function chan_on()
+    local ent = show_ent()
+    if ent == nil then
+        look() -- find the TV in front of you first
+        ent = show_ent()
+    end
+    if ent == nil then
+        say("can't see a TV. Face the TV and press NUMPAD3 again")
+        return
+    end
+    unskip_all()
+    if chan.rt == 0 then
+        local oka, id = call("GRAPHICS::_ALLOCATE_RENDER_TARGET", "i32,i32,i32,b->i32", 512, 512, 0x1C, false)
+        log("channel: allocate render target: " .. (oka and tostring(id) or "err"))
+        if not (oka and type(id) == "number" and id > 0) then
+            say("could not make a TV screen")
+            return
+        end
+        chan.rt = id
+    end
+    local oku, r = call("GRAPHICS::_UPDATE_RENDER_TARGET_ON_ENTITY", "h,i32,i32->i32", ent, 0, chan.rt)
+    log("channel: bind to TV: " .. (oku and tostring(r) or "err"))
+    chan.tv = ent
+    chan.on = true
+    chan.free_at = 0
+    chan.logged = false
+    say("ViceTube channel ON. NUMPAD3 again = normal TV")
+end
+
+local function chan_off(free: boolean)
+    if chan.tv then
+        local okr, err = call("GRAPHICS::_REMOVE_PER_ENTITY_RENDER_TARGET", "h->", chan.tv)
+        log("channel: give the TV its own screen back: " .. (okr and "ok" or tostring(err)))
+    end
+    chan.on = false
+    chan.tv = nil
+    if free and chan.rt ~= 0 then
+        chan.free_at = clock_ms + 1000 -- free our screen a second later, once the TV let go of it
+    end
+end
+
+local function chan_tick()
+    card_step()
+    if chan.free_at > 0 and clock_ms >= chan.free_at and not chan.on then
+        call("GRAPHICS::_DEALLOCATE_RENDER_TARGET", "i32->", chan.rt)
+        log("channel: freed our screen " .. chan.rt)
+        chan.rt, chan.free_at = 0, 0
+    end
+    if not chan.on or chan.card == nil then return end
+    local key = chan.card :: string
+    call("GRAPHICS::SET_SCRIPT_GFX_DRAW_ORDER", "i32->", 4)
+    call("HUD::SET_TEXT_RENDER_ID", "i32->", chan.rt)
+    call(SCRIPT_SPRITE, SCRIPT_SPRITE_SIG, key, vise.joaat(CARD_NAME), 0.5, 0.5, 1.0, 1.0, 0.0,
+        255, 255, 255, 255, 0.0, 0.0, 1.0, 1.0)
+    call("HUD::SET_TEXT_RENDER_ID", "i32->", default_rid)
+    if not chan.logged then
+        chan.logged = true
+        log("channel: drawing the ViceTube card on screen " .. chan.rt)
+    end
+end
+
 ------------------------------------------------------------------------
 -- Tick
 ------------------------------------------------------------------------
@@ -728,7 +861,7 @@ vise.on_tick(function(dt: number)
         started = true
         local ok, r = call("HUD::GET_DEFAULT_SCRIPT_RENDERTARGET_RENDER_ID", "->i32")
         if ok and type(r) == "number" then default_rid = r end
-        log(string.format("loaded v0.8: %d models in list, default render id %d. NUMPAD1 look, NUMPAD5 near, NUMPAD4 old scan, NUMPAD2 screen test, NUMPAD3 auto TV test, NUMPAD6 single ways, NUMPAD0 stop", (if load_catalog() then MODEL_COUNT else 0), default_rid))
+        log(string.format("loaded v0.9: %d models in list, default render id %d. NUMPAD1 look, NUMPAD5 near, NUMPAD4 old scan, NUMPAD2 screen test, NUMPAD3 ViceTube channel on/off, NUMPAD7 auto TV test, NUMPAD6 single ways, NUMPAD0 stop", (if load_catalog() then MODEL_COUNT else 0), default_rid))
     end
     local I = vise.input
     if I.just_pressed("NUMPAD1") then look() end
@@ -740,7 +873,8 @@ vise.on_tick(function(dt: number)
         if screen_test then make_our_picture() end
         say(screen_test and "screen test ON: you should see 1 to 3 pictures in the middle" or "screen test off")
     end
-    if I.just_pressed("NUMPAD3") then if show.on then show_end() else show_start() end end
+    if I.just_pressed("NUMPAD3") then if chan.on then chan_off(false); say("normal TV") else chan_on() end end
+    if I.just_pressed("NUMPAD7") then if show.on then show_end() else show_start() end end
     if I.just_pressed("NUMPAD6") then next_way() end
     if I.just_pressed("NUMPAD0") then stop_all() end
 
@@ -748,4 +882,5 @@ vise.on_tick(function(dt: number)
     if screen_test then screen_test_tick() end
     if tv_way > 0 then tv_tick() end
     if show.on then show_tick() end
+    chan_tick()
 end)
