@@ -1,4 +1,4 @@
--- ViceTube TV test v0.23 (step 2 of the ViceTube plan).
+-- ViceTube TV test v0.24 (step 2 of the ViceTube plan).
 -- Finds TVs near you and tries to put a test picture on the TV's own screen.
 -- Everything it learns goes to vise.log, lines start with "[ViceTube]".
 --
@@ -923,6 +923,22 @@ end
 
 local TEST_URL = "https://www.youtube.com/watch?v=aqz-KE-bpKQ" -- Big Buck Bunny (Blender, free film)
 
+-- The game handed the phone and the TV the same screen id (32767). Try other
+-- ways to ask for a screen and keep the first one that is different.
+local ALLOC_TRIES = {
+    { 512, 512, 0x1C, true }, { 432, 768, 0x1C, true }, { 256, 256, 0x1C, false },
+    { 1024, 512, 0x1C, false }, { 512, 1024, 0x1C, true },
+}
+local function second_screen(other: number, who: string): number
+    for i, a in ipairs(ALLOC_TRIES) do
+        local ok, id = call("GRAPHICS::_ALLOCATE_RENDER_TARGET", "i32,i32,i32,b->i32", a[1], a[2], a[3], a[4])
+        log(string.format("%s: screen try %d (%dx%d, %s): %s", who, i, a[1], a[2], tostring(a[4]), tostring(ok and id)))
+        if ok and type(id) == "number" and id > 0 and id ~= other then return id end
+    end
+    return 0
+end
+
+local glass_own: () -> number = function() return 0 end
 -- set by the phone app: called when the TV gets a screen id (the game can hand out the same one twice)
 local glass_clash: ((id: number) -> ())? = nil
 
@@ -1035,8 +1051,12 @@ end
 local function chan_tick()
     card_step()
     if chan.free_at > 0 and clock_ms >= chan.free_at and not chan.on then
-        call("GRAPHICS::_DEALLOCATE_RENDER_TARGET", "i32->", chan.rt)
-        log("channel: freed our screen " .. chan.rt)
+        if chan.rt == glass_own() then
+            log("channel: kept screen " .. chan.rt .. " (the phone app uses it)")
+        else
+            call("GRAPHICS::_DEALLOCATE_RENDER_TARGET", "i32->", chan.rt)
+            log("channel: freed our screen " .. chan.rt)
+        end
         chan.rt, chan.free_at = 0, 0
     end
     if not chan.on or chan.card == nil then return end
@@ -1541,6 +1561,7 @@ local glass = {
     phone = nil :: string?,
     rid = 0,
     own = 0,
+    shared = false,
     bound = nil :: string?,
     find_wait = 0.0,
     said = {} :: { [string]: boolean },
@@ -1608,11 +1629,16 @@ local function glass_ready(dt: number): boolean
         if glass.own == 0 then
             local ok, id = call("GRAPHICS::_ALLOCATE_RENDER_TARGET", "i32,i32,i32,b->i32", 432, 768, 0x1C, false)
             if ok and type(id) == "number" and id > 0 and chan.rt ~= 0 and id == chan.rt then
-                -- the TV already has this screen: drawing the app there would show it on the TV
-                log("app: the phone got the TV's screen id " .. id .. ", drawing into the phone's own screen instead")
-                glass.mode = "phone"
-                glass.rid = 0
-                return false
+                -- the TV already has this screen: try for another one
+                local other = second_screen(id, "app")
+                if other ~= 0 then
+                    glass.own = other
+                    log("app: own phone screen " .. other .. " (TV screen " .. chan.rt .. ")")
+                else
+                    log("app: only one screen to share: the TV shows the video once the app is closed")
+                    glass.own = id
+                    glass.shared = true
+                end
             elseif ok and type(id) == "number" and id > 0 then
                 glass.own = id
                 log("app: own phone screen " .. id .. " (TV screen " .. chan.rt .. ")")
@@ -1649,13 +1675,21 @@ local function glass_close()
     glass.rid = 0
 end
 
+glass_own = function() return glass.own end
+
 glass_clash = function(id: number)
     if glass.own ~= 0 and glass.own == id then
-        log("app: the TV got the phone's screen id " .. id .. ", the phone now draws into its own screen")
-        glass_unbind()
-        glass.own = 0
-        glass.mode = "phone"
-        glass.rid = 0
+        local other = second_screen(id, "app")
+        if other ~= 0 then
+            log("app: the phone now has its own screen " .. other .. " (TV " .. id .. ")")
+            glass_unbind()
+            glass.own = other
+            glass.rid = 0
+        else
+            -- one screen only: the phone keeps it while the app is open, the TV gets the video when it closes
+            log("app: only one screen to share: the TV shows the video once the app is closed")
+            glass.shared = true
+        end
     end
 end
 
@@ -1945,7 +1979,7 @@ vise.on_tick(function(dt: number)
         started = true
         local ok, r = call("HUD::GET_DEFAULT_SCRIPT_RENDERTARGET_RENDER_ID", "->i32")
         if ok and type(r) == "number" then default_rid = r end
-        log(string.format("loaded v0.23: %d models in list, default render id %d. NUMPAD1 look, NUMPAD5 near, NUMPAD4 old scan, NUMPAD2 screen test, NUMPAD3 ViceTube + YouTube test, NUMPAD9 ViceTube + clip, NUMPAD8 phone app, NUMPAD7 phone drawing way, NUMPAD6 single ways, NUMPAD0 stop", (if load_catalog() then MODEL_COUNT else 0), default_rid))
+        log(string.format("loaded v0.24: %d models in list, default render id %d. NUMPAD1 look, NUMPAD5 near, NUMPAD4 old scan, NUMPAD2 screen test, NUMPAD3 ViceTube + YouTube test, NUMPAD9 ViceTube + clip, NUMPAD8 phone app, NUMPAD7 phone drawing way, NUMPAD6 single ways, NUMPAD0 stop", (if load_catalog() then MODEL_COUNT else 0), default_rid))
     end
     local I = vise.input
     if I.just_pressed("NUMPAD1") then look() end
