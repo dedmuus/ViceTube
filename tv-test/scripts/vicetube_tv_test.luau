@@ -1,4 +1,4 @@
--- ViceTube TV test v0.26 (step 2 of the ViceTube plan).
+-- ViceTube TV test v0.27 (step 2 of the ViceTube plan).
 -- Finds TVs near you and tries to put a test picture on the TV's own screen.
 -- Everything it learns goes to vise.log, lines start with "[ViceTube]".
 --
@@ -136,7 +136,7 @@ local FRAME_NAME = "vicetube_frame"
 local FRAME_KEY = vise.mm3_64(FRAME_NAME)
 local video = { state = "none", why = "" }
 local card_row = 0
-local chan = { on = false, rt = 0, card = nil :: string?, tv = nil :: string?, tvs = {} :: { string }, lent = false, next_pick = 0.0, free_at = 0.0, logged = false, user_paused = false }
+local chan = { on = false, rt = 0, card = nil :: string?, tv = nil :: string?, tvs = {} :: { string }, tv_live = {} :: { [string]: boolean }, next_check = 0.0, lent = false, next_pick = 0.0, free_at = 0.0, logged = false, user_paused = false }
 
 local MODES = {
     { mode = "ours", label = "our picture" },
@@ -1094,6 +1094,7 @@ local function chan_off(free: boolean)
     end
     chan.on = false
     chan.lent = false
+    chan.tv_live = {}
     chan.tv = nil
     chan.tvs = {}
     resume_binks()
@@ -1114,6 +1115,19 @@ local function chan_tick()
             log("channel: freed our screen " .. chan.rt)
         end
         chan.rt, chan.free_at = 0, 0
+    end
+    if chan.on and not chan.lent and clock_ms >= chan.next_check then
+        -- a TV's screen only exists while that TV is on: (re)attach ours when one comes on
+        chan.next_check = clock_ms + 1500
+        for _, tv in ipairs(chan.tvs) do
+            local okr, ready = call("ENTITY::_ENTITY_IS_RENDER_TARGET_OF_TYPE_READY", "h,i32->b", tv, 0)
+            local live = okr and ready == true
+            if live and not chan.tv_live[tv] then
+                call("GRAPHICS::_UPDATE_RENDER_TARGET_ON_ENTITY", "h,i32,i32->i32", tv, 0, chan.rt)
+                log("channel: TV " .. hex(tv) .. " is on, showing ViceTube on it")
+            end
+            chan.tv_live[tv] = live
+        end
     end
     if not chan.on or chan.card == nil or chan.lent then return end
     local key = chan.card :: string
@@ -2042,7 +2056,7 @@ vise.on_tick(function(dt: number)
         started = true
         local ok, r = call("HUD::GET_DEFAULT_SCRIPT_RENDERTARGET_RENDER_ID", "->i32")
         if ok and type(r) == "number" then default_rid = r end
-        log(string.format("loaded v0.26: %d models in list, default render id %d. NUMPAD1 look, NUMPAD5 near, NUMPAD4 old scan, NUMPAD2 screen test, NUMPAD3 ViceTube + YouTube test, NUMPAD9 ViceTube + clip, NUMPAD8 phone app, NUMPAD7 phone drawing way, NUMPAD6 single ways, NUMPAD0 stop", (if load_catalog() then MODEL_COUNT else 0), default_rid))
+        log(string.format("loaded v0.27: %d models in list, default render id %d. NUMPAD1 look, NUMPAD5 near, NUMPAD4 old scan, NUMPAD2 screen test, NUMPAD3 ViceTube + YouTube test, NUMPAD9 ViceTube + clip, NUMPAD8 phone app, NUMPAD7 phone drawing way, NUMPAD6 single ways, NUMPAD0 stop", (if load_catalog() then MODEL_COUNT else 0), default_rid))
     end
     local I = vise.input
     if I.just_pressed("NUMPAD1") then look() end
